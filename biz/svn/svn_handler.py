@@ -380,9 +380,12 @@ class SVNHandler:
                     for path in paths_element.findall('path'):
                         action = path.get('action')
                         file_path = path.text
+                        # -v 的 XML 还带 prop-mods/text-mods/kind，用于判断属性变更（如 svn:mergeinfo）
                         paths.append({
                             'action': action,
-                            'path': file_path
+                            'path': file_path,
+                            'kind': path.get('kind'),
+                            'prop_mods': path.get('prop-mods') == 'true',
                         })
                 
                 commit_info = {
@@ -409,7 +412,8 @@ class SVNHandler:
         :param revision2: 新版本号
         :return: 差异内容
         """
-        target_url = f"{self.svn_repo_root_url}{file_path}"
+        # peg 用较新的 revision2：文件在其后可能被删除/移动，不带 peg 会按 HEAD 定位而失败。
+        target_url = self._with_peg_revision(f"{self.svn_repo_root_url}{file_path}", revision2)
         command = [
             'svn', 'diff',
             '-r', f'{revision1}:{revision2}',
@@ -600,6 +604,18 @@ class SVNHandler:
 
         return changes
 
+    @staticmethod
+    def _with_peg_revision(url: str, revision) -> str:
+        """给 URL 附加 peg revision（URL@revision）。
+
+        `svn cat -r N URL` 的 -r 只是**操作版本**，URL 本身仍按 peg revision（默认 HEAD）定位。
+        因此若文件在 N 之后的提交里被删除/移动，HEAD 上已不存在，svn 会报
+        `File not found: revision <HEAD>, path ...`（即使 rN 时文件确实存在）。
+        写成 URL@N 让路径也按 N 解析，才能稳定读取历史版本。
+        路径中本身含 '@' 时也安全：SVN 以最后一个 '@' 分隔 peg。
+        """
+        return f"{url}@{revision}"
+
     def _get_file_content(self, file_path: str, revision: str) -> str:
         """
         获取指定版本的文件内容
@@ -607,7 +623,7 @@ class SVNHandler:
         :param revision: 版本号
         :return: 文件内容
         """
-        target_url = f"{self.svn_repo_root_url}{file_path}"
+        target_url = self._with_peg_revision(f"{self.svn_repo_root_url}{file_path}", revision)
         command = [
             'svn', 'cat',
             '-r', revision,
@@ -633,7 +649,9 @@ class SVNHandler:
         :param revision: 版本号
         :return: 文件原始字节；失败返回 None
         """
-        target_url = f"{self.svn_repo_root_url}{file_path}"
+        # 必须带 peg revision：审查历史提交时，文件可能在后续提交里被删除/移动，
+        # 不带 peg 会按 HEAD 定位路径而报 W160013 File not found（见 _with_peg_revision）。
+        target_url = self._with_peg_revision(f"{self.svn_repo_root_url}{file_path}", revision)
         command = [
             'svn', 'cat',
             '-r', str(revision),
@@ -652,6 +670,39 @@ class SVNHandler:
         except Exception as e:
             logger.error(f"svn cat 获取文件字节异常 ({target_url}, r{revision}): {e}")
             return None
+
+    def has_mergeinfo_change(self, repo_path: str, revision: str) -> bool:
+        """判断某路径在 revision 是否变更了 svn:mergeinfo（SVN 合并的权威标志）。
+
+        `svn log -v` 只能看出「有属性变更」（如 svn:ignore 也是 prop-mods），无法区分属性名，
+        因此对候选路径比对 r(N-1) 与 rN 的 svn:mergeinfo 值：值有变化才说明发生了合并。
+        :param repo_path: 仓库根相对路径（与 svn log 的 paths 一致，如 /d4/trunk）
+        :param revision: 被检查的版本号
+        :return: 是否为合并（属性读取失败时返回 False，宁可多审一次也不误跳过）
+        """
+        if not str(revision).isdigit():
+            return False
+        current_rev = int(revision)
+        if current_rev <= 1:
+            return False
+        base_url = f"{self.svn_repo_root_url}{repo_path}"
+        current = self._get_mergeinfo_property(base_url, str(current_rev))
+        if not current:
+            return False
+        previous = self._get_mergeinfo_property(base_url, str(current_rev - 1)) or ''
+        return current != previous
+
+    def _get_mergeinfo_property(self, url: str, revision: str) -> Optional[str]:
+        """读取指定版本的 svn:mergeinfo 属性；属性不存在或命令失败返回 None。"""
+        command = [
+            'svn', 'propget', 'svn:mergeinfo',
+            '-r', revision,
+            self._with_peg_revision(url, revision),
+        ]
+        stdout, _stderr, returncode = self._run_svn_command(command, cwd=None)
+        if returncode != 0:
+            return None
+        return stdout.strip()
 
     def _workcopy_path_to_repo_path(self, file_path: str) -> str:
         """把工作副本根相对路径（如 config/item.xlsx）转换为仓库根相对路径（如 /trunk/config/item.xlsx）。
@@ -780,7 +831,8 @@ class SVNHandler:
             # 注意：这里必须用 svn_remote_url（对应工作副本根目录），而不是 svn_repo_root_url
             # （对应整个仓库根）。file_path 是相对于工作副本根目录的路径，两者拼接基准不同，
             # 用错会导致 svn cat 404（尤其当 remote_url 只是仓库里的某个子目录如 trunk 时）。
-            target_url = f"{self.svn_remote_url}/{file_path.lstrip('/')}"
+            # 带 peg revision：文件若在后续提交里被删除/移动，不带 peg 会按 HEAD 定位而失败。
+            target_url = self._with_peg_revision(f"{self.svn_remote_url}/{file_path.lstrip('/')}", revision)
             command = ['svn', 'cat', '-r', str(revision), target_url]
             stdout, stderr, returncode = self._run_svn_command(command, cwd=None)
             if returncode != 0:

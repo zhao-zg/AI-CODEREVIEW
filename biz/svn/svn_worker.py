@@ -1,8 +1,9 @@
 import os
 import json
+import re
 import traceback
 from datetime import datetime, timezone
-from typing import List, Dict
+from typing import List, Dict, Tuple
 
 from biz.entity.review_entity import SvnReviewEntity
 from biz.event.event_manager import event_manager
@@ -324,6 +325,21 @@ def handle_svn_changes(svn_remote_url: str, svn_local_path: str, svn_username: s
         logger.error('SVN变更检测出现未知错误: %s', error_message)
 
 
+def _path_svn_line(path: str) -> str:
+    """从单个仓库根相对路径中提取 SVN 线（trunk / branches/分支名 / tags/标签名）。
+
+    线目录可能位于路径任意深度（如 /d4/devel/trunk/server/x.java），取第一个匹配的线段；
+    不存在标准线目录时返回空串。
+    """
+    parts = (path or '').strip('/').split('/')
+    for i, part in enumerate(parts):
+        if part in ('trunk', 'branches', 'tags'):
+            if part in ('branches', 'tags') and i + 1 < len(parts) and parts[i + 1]:
+                return f"{part}/{parts[i + 1]}"
+            return part
+    return ''
+
+
 def _extract_svn_line(commit: Dict) -> str:
     """从提交路径中提取 SVN 线（trunk / branches_xxx / tags_xxx），用于按线匹配推送 Webhook。
 
@@ -334,22 +350,11 @@ def _extract_svn_line(commit: Dict) -> str:
     路径中不存在标准线目录（如仓库根直接放代码）或无法提取时返回空串，调用方回退默认 Webhook。
     多个路径分属不同线时取首个，跨线提交本身极少见。
     """
-    import re
-    paths = commit.get('paths') or []
-    for path_info in paths:
-        path = (path_info.get('path') or '').strip('/')
-        parts = path.split('/')
-        if not parts:
-            continue
-        # 在任意深度定位线目录段：trunk 本身即线；branches/tags 需取紧随其后的分支/标签名
-        for i, part in enumerate(parts):
-            if part in ('trunk', 'branches', 'tags'):
-                if part in ('branches', 'tags') and i + 1 < len(parts) and parts[i + 1]:
-                    line = f"{part}_{parts[i + 1]}"
-                else:
-                    line = part
-                # slug 化：branches/dev-1.0 → branches_dev_1_0（环境变量键须为字母数字下划线）
-                return re.sub(r'[^A-Za-z0-9]+', '_', line).strip('_') or ''
+    for path_info in commit.get('paths') or []:
+        line = _path_svn_line(path_info.get('path') or '')
+        if line:
+            # slug 化：branches/dev-1.0 → branches_dev_1_0（环境变量键须为字母数字下划线）
+            return re.sub(r'[^A-Za-z0-9]+', '_', line).strip('_') or ''
     return ''
 
 
@@ -461,19 +466,10 @@ def process_svn_commit(svn_handler: SVNHandler, commit: Dict, svn_path: str, rep
         logger.info(f'处理SVN提交: r{revision} by {author}')
 
         # === Merge提交检查 ===
-        if repo_config:
-            # 使用增强检测（如果启用）或传统检测
-            from biz.utils.default_config import get_env_bool
-            use_enhanced = get_env_bool('USE_ENHANCED_MERGE_DETECTION', False)
-            
-            if use_enhanced:
-                should_skip = should_skip_merge_commit_enhanced(repo_config, commit, svn_handler)
-            else:
-                should_skip = should_skip_merge_commit(repo_config, message)
-            
-            if should_skip:
-                logger.info(f'跳过merge提交 r{revision}: {message[:100]}...')
-                return  # merge提交跳过，直接返回
+        # 仅当仓库禁用 merge 审查（enable_merge_review=false）时才会检测并跳过
+        if repo_config and should_skip_merge_commit(repo_config, commit, svn_handler):
+            logger.info(f'跳过merge提交 r{revision}: {message[:100]}...')
+            return  # merge提交跳过，直接返回
         # === Merge提交检查 END ===
 
         # 获取提交的变更
@@ -676,10 +672,64 @@ def process_svn_commit(svn_handler: SVNHandler, commit: Dict, svn_path: str, rep
         # 异常情况也不影响检查点更新
 
 
-def is_merge_commit(message: str) -> bool:
+# merge 提交消息关键词（模块加载时预编译，避免每次检测重建正则列表）
+_MERGE_MESSAGE_PATTERNS = tuple(re.compile(p) for p in (
+    r'merged?\s+.*from\s+',      # "merged xxx from yyy"
+    r'merged?\s+.*into\s+',      # "merged xxx into yyy"
+    r'merged?\s+.*to\s+',        # "merged xxx to yyy"
+    r'merged?\s+/branches',      # "merged /branches/xxx"
+    r'merged?\s+r?\d+',          # "merged r12345"
+    r'merged?\s+branch',         # "merged branch xxx"
+    r'merge\s+branch',           # "merge branch"
+    r'merge\s+pull\s+request',   # "merge pull request"
+    r'merge\s+pr\s+',            # "merge pr #123"
+    r'auto-?merged?',            # "auto-merged" or "automerged"
+    r'merged?\s+via\s+svn',      # "merged via svn"
+    r'^merged?$',                # 单独的"merge"或"merged"
+    r'merge\s*[:;-]',            # "merge:" or "merge-"
+    r'merging\s+',               # "merging changes"
+    r'merge\s+from\s+',          # "merge from trunk"
+    r'merge\s+to\s+',            # "merge to branch"
+    r'merge\s+into\s+',          # "merge into main"
+    r'merge\s+of\s+',            # "merge of changes"
+    r'merge\s+rev',              # "merge rev"
+    r'合并\s*[:;-]',             # 中文的"合并:"或"合并-"
+    r'合并\s*分支',              # "合并分支"
+    r'合并\s*请求',              # "合并请求"
+    r'合并\s*提交',              # "合并提交"
+    r'合并\s*变更',              # "合并变更"
+    r'合并\s*代码',              # "合并代码"
+    r'合并\s*到',                # "合并到"
+    r'合并\s*从',                # "合并从"
+    r'合并\s*主线',              # "合并主线"
+    r'合并了修改版本号',          # "合并了修改版本号"
+))
+
+# ============================================================
+# merge 检测：强/弱证据两层计分
+# 强证据单独命中即可越过默认阈值（.env.dist 推荐 0.45，未配置时回退 0.4）；
+# 弱证据全部命中合计 0.35，不足以单独判定为 merge——
+# 避免「trunk 线内一次改了几十个文件」这类普通提交被误判（曾是真实误报来源）。
+# ============================================================
+MERGE_WEIGHT_MESSAGE = 0.5          # 强证据：提交消息命中 merge 关键词
+MERGE_WEIGHT_MERGEINFO = 0.6        # 强证据：svn:mergeinfo 属性实际变更
+MERGE_WEIGHT_LARGE_FILES = 0.1      # 弱证据：文件数 > MERGE_LARGE_FILE_COUNT
+MERGE_WEIGHT_MODERATE_FILES = 0.05  # 弱证据：文件数 > MERGE_MODERATE_FILE_COUNT
+MERGE_WEIGHT_CROSS_LINE = 0.1       # 弱证据：跨线修改（trunk 与 branches/xxx 同时变化）
+MERGE_WEIGHT_HIGH_MOD_RATIO = 0.05  # 弱证据：修改占比 > MERGE_HIGH_MOD_RATIO
+MERGE_WEIGHT_AUTOMATED_AUTHOR = 0.1  # 弱证据：自动化账户提交
+MERGE_LARGE_FILE_COUNT = 20
+MERGE_MODERATE_FILE_COUNT = 10
+MERGE_HIGH_MOD_RATIO = 0.8
+
+# 自动化账户关键词：按词元精确匹配（短词如 ci 用子串会误伤 cindy/garcia 等真人账号）
+_AUTOMATED_AUTHOR_TOKENS = frozenset({'buildbot', 'jenkins', 'ci', 'auto', 'merge', 'system'})
+
+
+def message_indicates_merge(message: str) -> bool:
     """
-    判断提交信息是否为merge提交（基础版本，保持向后兼容）
-    常见的merge提交信息模式：
+    提交信息是否包含 merge 关键词（检测的一个证据维度，不是唯一判据）
+    常见模式：
     - "Merged ..."
     - "Merge branch ..."
     - "Merge pull request ..." 
@@ -688,59 +738,84 @@ def is_merge_commit(message: str) -> bool:
     """
     if not message:
         return False
-    
+
     message_lower = message.lower().strip()
-    
-    # 增强的merge提交模式（使用正则表达式）
-    import re
-    merge_patterns = [
-        r'merged?\s+.*from\s+',      # "merged xxx from yyy"
-        r'merged?\s+.*into\s+',      # "merged xxx into yyy"
-        r'merged?\s+.*to\s+',        # "merged xxx to yyy"
-        r'merged?\s+/branches',      # "merged /branches/xxx"
-        r'merged?\s+r?\d+',          # "merged r12345"  
-        r'merged?\s+branch',         # "merged branch xxx"
-        r'merge\s+branch',           # "merge branch"
-        r'merge\s+pull\s+request',   # "merge pull request"
-        r'merge\s+pr\s+',            # "merge pr #123"
-        r'auto-?merged?',            # "auto-merged" or "automerged"
-        r'merged?\s+via\s+svn',      # "merged via svn"
-        r'^merged?$',                # 单独的"merge"或"merged"
-        r'merge\s*[:;-]',            # "merge:" or "merge-"
-        r'merging\s+',               # "merging changes"
-        r'merge\s+from\s+',          # "merge from trunk"
-        r'merge\s+to\s+',            # "merge to branch"
-        r'merge\s+into\s+',          # "merge into main"
-        r'merge\s+of\s+',            # "merge of changes"
-        r'merge\s+rev',              # "merge rev"
-        r'合并\s*[:;-]',             # 中文的"合并:"或"合并-"
-        r'合并\s*分支',              # "合并分支"
-        r'合并\s*请求',              # "合并请求"
-        r'合并\s*提交',              # "合并提交"
-        r'合并\s*变更',              # "合并变更"
-        r'合并\s*代码',              # "合并代码"
-        r'合并\s*到',                # "合并到"
-        r'合并\s*从',                # "合并从"
-        r'合并\s*主线',              # "合并主线"
-        r'合并了修改版本号',          # "合并了修改版本号"
-    ]
-    
-    # 检查是否匹配任何merge模式
-    for pattern in merge_patterns:
-        if re.search(pattern, message_lower):
-            return True
-    
-    return False
+    return any(pattern.search(message_lower) for pattern in _MERGE_MESSAGE_PATTERNS)
 
 
-def is_merge_commit_enhanced(commit: Dict, svn_handler=None) -> Dict:
+def _detect_mergeinfo_evidence(commit: Dict, svn_handler=None) -> List[str]:
+    """用 svn:mergeinfo 属性变化确认是否真的发生了合并（SVN 合并的权威标志）。
+
+    `svn log -v` 的路径只带 prop-mods 标记，无法区分是 svn:mergeinfo 还是 svn:ignore 等
+    普通属性变更，所以这里对候选目录做一次 propget 比对（rN 与 r(N-1)）。
+    只在「目录有属性变更」时查询，通常最多 1 个候选；读取失败一律视为不是合并证据。
     """
-    增强的merge提交检测，支持多维度分析
-    
+    if svn_handler is None or not hasattr(svn_handler, 'has_mergeinfo_change'):
+        return []
+    revision = str(commit.get('revision', ''))
+    for path_info in commit.get('paths') or []:
+        if not path_info.get('prop_mods') or path_info.get('kind') != 'dir':
+            continue
+        path = path_info.get('path') or ''
+        if svn_handler.has_mergeinfo_change(path, revision):
+            return [f'mergeinfo_changed: {path}']
+    return []
+
+
+def _detect_path_evidence(paths: List[Dict]) -> Tuple[List[str], float]:
+    """路径维度弱证据：文件数量 + 跨线修改。"""
+    indicators, score = [], 0.0
+
+    if len(paths) > MERGE_LARGE_FILE_COUNT:
+        indicators.append(f'large_file_count: {len(paths)} files')
+        score += MERGE_WEIGHT_LARGE_FILES
+    elif len(paths) > MERGE_MODERATE_FILE_COUNT:
+        indicators.append(f'moderate_file_count: {len(paths)} files')
+        score += MERGE_WEIGHT_MODERATE_FILES
+
+    # 跨线修改（如同时改动 trunk 与 branches/xxx）才是合并特征。
+    # 注意不能把「路径里出现 /trunk/」当成信号：标准 SVN 布局下每个提交都在 trunk 里，
+    # 那样会让任意提交白拿分（这正是普通提交被误判为 merge 的原因）。
+    lines = {_path_svn_line(p.get('path') or '') for p in paths}
+    lines.discard('')
+    if len(lines) > 1:
+        indicators.append(f'cross_line: {", ".join(sorted(lines))}')
+        score += MERGE_WEIGHT_CROSS_LINE
+
+    return indicators, score
+
+
+def _detect_stats_evidence(paths: List[Dict]) -> Tuple[List[str], float]:
+    """变更统计弱证据：高修改占比（文件数量已在路径维度计分，这里不重复计分）。"""
+    if not paths:
+        return [], 0.0
+    modified = sum(1 for p in paths if p.get('action', 'M') == 'M')
+    mod_ratio = modified / len(paths)
+    if mod_ratio > MERGE_HIGH_MOD_RATIO:
+        return [f'high_modification_ratio: {mod_ratio:.2f}'], MERGE_WEIGHT_HIGH_MOD_RATIO
+    return [], 0.0
+
+
+def _detect_author_evidence(author: str) -> Tuple[List[str], float]:
+    """作者维度弱证据：自动化账户（CI/构建机器人）提交。"""
+    tokens = set(re.split(r'[^a-z0-9]+', (author or '').lower()))
+    if tokens & _AUTOMATED_AUTHOR_TOKENS:
+        return [f'automated_author: {author}'], MERGE_WEIGHT_AUTOMATED_AUTHOR
+    return [], 0.0
+
+
+def detect_merge(commit: Dict, svn_handler=None) -> Dict:
+    """
+    检测 SVN 提交是否为 merge（多维度、强/弱证据综合判断）
+
+    只有「强证据」才足以判定为 merge：命中 merge 关键词（MERGE_WEIGHT_MESSAGE）
+    或 svn:mergeinfo 变更（MERGE_WEIGHT_MERGEINFO）。弱证据（文件数量、跨线路径、
+    修改占比、自动账户）合计不超过 0.35，低于默认阈值。
+
     Args:
         commit: SVN提交信息字典
-        svn_handler: SVN处理器实例（可选）
-    
+        svn_handler: SVN处理器实例（可选，用于 svn:mergeinfo 校验）
+
     Returns:
         检测结果字典：{
             'is_merge': bool,
@@ -755,156 +830,62 @@ def is_merge_commit_enhanced(commit: Dict, svn_handler=None) -> Dict:
         'detection_methods': [],
         'evidence': {}
     }
-    
-    message = commit.get('message', '')
-    revision = commit.get('revision', '')
+
+    def add_evidence(method: str, indicators, score: float):
+        if indicators:
+            result['detection_methods'].append(method)
+            result['evidence'][method] = indicators
+            result['confidence'] += score
+
     paths = commit.get('paths', [])
-    author = commit.get('author', '')
-    
-    # 1. 基于提交消息的检测（权重40%）
-    if is_merge_commit(message):
-        result['detection_methods'].append('message')
-        result['evidence']['message'] = {'patterns_matched': True}
-        result['confidence'] += 0.4
-    
-    # 2. 基于文件路径和数量的检测（权重30%）
-    path_indicators = []
-    
-    # 大量文件修改（可能是merge）
-    if len(paths) > 20:
-        path_indicators.append(f'large_file_count: {len(paths)} files')
-        result['confidence'] += 0.15
-    elif len(paths) > 10:
-        path_indicators.append(f'moderate_file_count: {len(paths)} files')
-        result['confidence'] += 0.1
-    
-    # 检查分支相关路径
-    import re
-    branch_paths = []
-    for path_info in paths:
-        path = path_info.get('path', '')
-        if re.search(r'/(branches?|trunk|tags?)/|_(branch|dev|feature)_', path, re.IGNORECASE):
-            branch_paths.append(path)
-    
-    if branch_paths:
-        path_indicators.append(f'branch_paths: {len(branch_paths)} paths')
-        result['confidence'] += 0.15
-    
-    if path_indicators:
-        result['detection_methods'].append('paths')
-        result['evidence']['paths'] = path_indicators
-    
-    # 3. 基于变更统计的检测（权重20%）
-    stats_indicators = []
-    
-    # 统计变更类型
-    actions = {}
-    for path_info in paths:
-        action = path_info.get('action', 'M')
-        actions[action] = actions.get(action, 0) + 1
-    
-    total_changes = len(paths)
-    if total_changes > 15:
-        stats_indicators.append(f'large_changeset: {total_changes} files')
-        result['confidence'] += 0.1
-    
-    # 修改占比高（merge常见特征）
-    if total_changes > 0:
-        mod_ratio = actions.get('M', 0) / total_changes
-        if mod_ratio > 0.8:
-            stats_indicators.append(f'high_modification_ratio: {mod_ratio:.2f}')
-            result['confidence'] += 0.1
-    
-    if stats_indicators:
-        result['detection_methods'].append('stats')
-        result['evidence']['stats'] = stats_indicators
-    
-    # 4. 基于作者模式的检测（权重10%）
-    time_indicators = []
-    automated_authors = ['buildbot', 'jenkins', 'ci', 'auto', 'merge', 'system']
-    if any(bot in author.lower() for bot in automated_authors):
-        time_indicators.append(f'automated_author: {author}')
-        result['confidence'] += 0.1
-    
-    if time_indicators:
-        result['detection_methods'].append('time')
-        result['evidence']['time'] = time_indicators
-    
+
+    # 强证据：消息关键词；未命中时才做 svn:mergeinfo 比对（省两次 svn 远程调用）
+    if message_indicates_merge(commit.get('message', '')):
+        add_evidence('message', {'patterns_matched': True}, MERGE_WEIGHT_MESSAGE)
+    else:
+        add_evidence('svn', _detect_mergeinfo_evidence(commit, svn_handler), MERGE_WEIGHT_MERGEINFO)
+
+    # 弱证据
+    add_evidence('paths', *_detect_path_evidence(paths))
+    add_evidence('stats', *_detect_stats_evidence(paths))
+    add_evidence('author', *_detect_author_evidence(commit.get('author', '')))
+
+    result['confidence'] = min(1.0, result['confidence'])
+
     # 最终判断（置信度阈值可配置）
     from biz.utils.default_config import get_env_with_default
     confidence_threshold = float(get_env_with_default('MERGE_DETECTION_THRESHOLD', '0.4'))
-    
+
     # 修复浮点数精度问题，添加小的容差 (1e-10)
     result['is_merge'] = (result['confidence'] + 1e-10) >= confidence_threshold
-    result['confidence'] = min(1.0, result['confidence'])
-    
+
     return result
 
 
-def should_skip_merge_commit(repo_config: dict, commit_message: str) -> bool:
+def should_skip_merge_commit(repo_config: dict, commit: Dict, svn_handler=None) -> bool:
     """
-    根据仓库配置判断是否应该跳过merge提交（传统方法）
+    判断提交是否为 merge 且按仓库配置应跳过审查。
+
+    先查 `enable_merge_review`（默认 True = merge 也审查）：开启时无论是否 merge 都不跳过，
+    直接短路返回，不执行任何检测——避免白跑 svn:mergeinfo 远程比对，也避免输出
+    「识别为merge提交」这类容易让人误以为提交被跳过的日志。
+
     :param repo_config: 仓库配置字典
-    :param commit_message: 提交消息
+    :param commit: 完整的提交信息字典
+    :param svn_handler: SVN处理器实例（可选，用于 svn:mergeinfo 校验）
     :return: True表示应该跳过，False表示应该处理
     """
-    # 检查是否为merge提交
-    if not is_merge_commit(commit_message):
-        return False  # 不是merge提交，不跳过
-    
-    # 获取仓库的merge配置，默认为True（审查merge提交）
-    enable_merge_review = repo_config.get('enable_merge_review', True)
-    
-    # 如果禁用了merge审查，则跳过
-    if not enable_merge_review:
-        logger.info(f'Merge提交已禁用审查，跳过: {commit_message[:100]}...')
-        return True
-    
-    return False  # 启用了merge审查，不跳过
+    if repo_config.get('enable_merge_review', True):
+        return False
 
+    detection_result = detect_merge(commit, svn_handler)
+    if not detection_result['is_merge']:
+        return False
 
-def should_skip_merge_commit_enhanced(repo_config: dict, commit: Dict, svn_handler=None) -> bool:
-    """
-    增强版本的merge提交跳过判断
-    
-    Args:
-        repo_config: 仓库配置字典
-        commit: 完整的提交信息字典
-        svn_handler: SVN处理器实例（可选）
-    
-    Returns:
-        True表示应该跳过，False表示应该处理
-    """
-    from biz.utils.default_config import get_env_bool
-    
-    # 检查是否启用增强检测
-    use_enhanced_detection = get_env_bool('USE_ENHANCED_MERGE_DETECTION', False)
-    
-    if use_enhanced_detection:
-        # 使用增强检测
-        detection_result = is_merge_commit_enhanced(commit, svn_handler)
-        is_merge = detection_result['is_merge']
-        
-        if is_merge:
-            logger.info(f'增强检测识别为merge提交 (置信度: {detection_result["confidence"]:.2f}, '
-                       f'方法: {", ".join(detection_result["detection_methods"])}): '
-                       f'{commit.get("message", "")[:100]}...')
-    else:
-        # 使用传统检测
-        is_merge = is_merge_commit(commit.get('message', ''))
-    
-    if not is_merge:
-        return False  # 不是merge提交，不跳过
-    
-    # 获取仓库的merge配置，默认为True（审查merge提交）
-    enable_merge_review = repo_config.get('enable_merge_review', True)
-    
-    # 如果禁用了merge审查，则跳过
-    if not enable_merge_review:
-        logger.info(f'Merge提交已禁用审查，跳过: {commit.get("message", "")[:100]}...')
-        return True
-    
-    return False  # 启用了merge审查，不跳过
+    logger.info(f'识别为merge提交 (置信度: {detection_result["confidence"]:.2f}, '
+                f'方法: {", ".join(detection_result["detection_methods"])})，'
+                f'已禁用 merge 审查，跳过: {commit.get("message", "")[:100]}...')
+    return True
 
 
 def _fix_unquoted_json(config_str: str) -> str:
@@ -912,8 +893,6 @@ def _fix_unquoted_json(config_str: str) -> str:
     修复无引号的JSON配置
     将 {name:value,key:value} 格式转换为 {"name":"value","key":"value"} 格式
     """
-    import re
-    
     try:
         # 这是一个简化的修复，适用于基本的键值对
         # 模式: 匹配键值对格式 key:value

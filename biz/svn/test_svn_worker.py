@@ -134,5 +134,148 @@ class TestScheduledIncrementalCheck(TestCase):
         self.assertEqual(SVNCheckpointManager.get_last_revision(REPO), 108)
 
 
+class TestDetectMerge(TestCase):
+    """merge 检测：弱信号（文件数/路径/占比）不能单独判定为 merge。
+
+    实际误判：某仓库标准布局是 /d4/trunk/...，此前「路径包含 /trunk/」恒加分，
+    加上文件数 >20、修改占比 >80%，普通提交就能拿到 0.50 而被当成 merge。
+    """
+
+    def _paths(self, count, line='/d4/trunk', action='M', kind='file', prop_mods=False):
+        return [{'path': f'{line}/src/f{i}.py', 'action': action, 'kind': kind, 'prop_mods': prop_mods}
+                for i in range(count)]
+
+    def _commit(self, message='', paths=None, author='dev', revision='100'):
+        return {'revision': revision, 'author': author, 'date': '', 'message': message,
+                'paths': paths if paths is not None else []}
+
+    @patch.dict(os.environ, {'MERGE_DETECTION_THRESHOLD': '0.45'})
+    def test_large_commit_inside_trunk_is_not_merge(self):
+        commit = self._commit(
+            '1.好像只能看到真实房间rid，不用看到观战rid\n'
+            '2.文明战可以取消报名\n'
+            '3.文明战2小时内拒绝报名（预约会自动取消）',
+            self._paths(24),
+        )
+
+        result = svn_worker.detect_merge(commit)
+
+        self.assertFalse(result['is_merge'])
+        self.assertLess(result['confidence'], 0.45)
+
+    @patch.dict(os.environ, {'MERGE_DETECTION_THRESHOLD': '0.45'})
+    def test_automated_author_alone_does_not_reach_threshold(self):
+        commit = self._commit('nightly sync', self._paths(30), author='jenkins')
+
+        result = svn_worker.detect_merge(commit)
+
+        self.assertFalse(result['is_merge'])
+
+    @patch.dict(os.environ, {'MERGE_DETECTION_THRESHOLD': '0.45'})
+    def test_cross_line_paths_are_reported_but_not_decisive(self):
+        paths = self._paths(3, line='/d4/trunk') + self._paths(3, line='/d4/branches/dev')
+
+        result = svn_worker.detect_merge(self._commit('sync', paths))
+
+        self.assertIn('paths', result['detection_methods'])
+        self.assertTrue(any('cross_line' in i for i in result['evidence']['paths']))
+        self.assertFalse(result['is_merge'])
+
+    @patch.dict(os.environ, {'MERGE_DETECTION_THRESHOLD': '0.45'})
+    def test_merge_keyword_message_is_merge_without_svn_calls(self):
+        handler = MagicMock()
+
+        result = svn_worker.detect_merge(
+            self._commit('Merge branch feature/login into trunk'), handler)
+
+        self.assertTrue(result['is_merge'])
+        self.assertIn('message', result['detection_methods'])
+        handler.has_mergeinfo_change.assert_not_called()
+
+    @patch.dict(os.environ, {'MERGE_DETECTION_THRESHOLD': '0.45'})
+    def test_mergeinfo_change_is_merge_even_without_keywords(self):
+        handler = MagicMock()
+        handler.has_mergeinfo_change.return_value = True
+        paths = [{'path': '/d4/trunk', 'action': 'M', 'kind': 'dir', 'prop_mods': True}]
+
+        result = svn_worker.detect_merge(
+            self._commit('r100-104 integration', paths), handler)
+
+        self.assertTrue(result['is_merge'])
+        self.assertIn('svn', result['detection_methods'])
+        handler.has_mergeinfo_change.assert_called_once_with('/d4/trunk', '100')
+
+    @patch.dict(os.environ, {'MERGE_DETECTION_THRESHOLD': '0.45'})
+    def test_plain_directory_property_change_is_not_merge(self):
+        # svn:ignore 之类的属性变更同样带 prop-mods，但 mergeinfo 没变
+        handler = MagicMock()
+        handler.has_mergeinfo_change.return_value = False
+        paths = [{'path': '/d4/trunk', 'action': 'M', 'kind': 'dir', 'prop_mods': True}]
+
+        result = svn_worker.detect_merge(
+            self._commit('add ignore rule', paths), handler)
+
+        self.assertFalse(result['is_merge'])
+
+    def test_automated_author_matches_tokens_not_substrings(self):
+        # 'ci' 子串会误伤 cindy/garcia 等真人账号，必须按词元匹配
+        self.assertEqual(svn_worker._detect_author_evidence('cindy'), ([], 0.0))
+        self.assertEqual(svn_worker._detect_author_evidence('garcia'), ([], 0.0))
+        indicators, score = svn_worker._detect_author_evidence('gitlab-ci')
+        self.assertTrue(indicators)
+        self.assertGreater(score, 0)
+        indicators, _ = svn_worker._detect_author_evidence('jenkins')
+        self.assertTrue(indicators)
+
+    def test_extract_svn_line_still_handles_deep_paths(self):
+        # 重构出 _path_svn_line 后，按线推送的既有行为必须保持不变
+        commit = {'paths': [{'path': '/d4/devel/trunk/server/x.java', 'action': 'M'}]}
+        self.assertEqual(svn_worker._extract_svn_line(commit), 'trunk')
+
+        commit = {'paths': [{'path': '/project/branches/dev-1.0/code.py', 'action': 'M'}]}
+        self.assertEqual(svn_worker._extract_svn_line(commit), 'branches_dev_1_0')
+
+        commit = {'paths': [{'path': '/code/x.py', 'action': 'M'}]}
+        self.assertEqual(svn_worker._extract_svn_line(commit), '')
+
+
+class TestShouldSkipMergeCommit(TestCase):
+    """should_skip_merge_commit：先查 enable_merge_review 短路，再执行 merge 检测。"""
+
+    def _commit(self, message='Merge branch dev into trunk'):
+        return {'revision': '100', 'author': 'dev', 'date': '', 'message': message, 'paths': []}
+
+    @patch.dict(os.environ, {'MERGE_DETECTION_THRESHOLD': '0.45'})
+    def test_merge_review_enabled_skips_detection_entirely(self):
+        # 默认 enable_merge_review=True：不跳过且完全不执行检测（不花 svn 调用、不打误导日志）
+        handler = MagicMock()
+
+        self.assertFalse(svn_worker.should_skip_merge_commit({}, self._commit(), handler))
+        self.assertFalse(svn_worker.should_skip_merge_commit(
+            {'enable_merge_review': True}, self._commit(), handler))
+        handler.has_mergeinfo_change.assert_not_called()
+
+    @patch.dict(os.environ, {'MERGE_DETECTION_THRESHOLD': '0.45'})
+    def test_disabled_merge_review_uses_detection_result(self):
+        config = {'enable_merge_review': False}
+        handler = MagicMock()
+        handler.has_mergeinfo_change.return_value = False
+
+        self.assertTrue(svn_worker.should_skip_merge_commit(config, self._commit(), handler))
+        self.assertFalse(svn_worker.should_skip_merge_commit(
+            config, self._commit('fix payment bug'), handler))
+
+    @patch.dict(os.environ, {'MERGE_DETECTION_THRESHOLD': '0.45'})
+    def test_disabled_merge_review_detects_mergeinfo_only_commit(self):
+        # 没有 merge 关键词、但 svn:mergeinfo 有变化 -> 仍应跳过
+        config = {'enable_merge_review': False}
+        handler = MagicMock()
+        handler.has_mergeinfo_change.return_value = True
+        commit = self._commit('sync branch work')
+        commit['paths'] = [{'path': '/d4/trunk', 'action': 'M', 'kind': 'dir', 'prop_mods': True}]
+
+        self.assertTrue(svn_worker.should_skip_merge_commit(config, commit, handler))
+
+
 if __name__ == '__main__':
     main()

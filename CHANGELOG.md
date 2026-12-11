@@ -1,5 +1,20 @@
 # 更新
 
+## [v2.2.5] - 2026-12-11
+
+### 🐛 修复
+- **merge 检测把普通大提交误判为 merge**: 此前「路径包含 `/trunk/`」在所有标准 SVN 布局的提交里恒成立、单独加 0.15，再加上文件数 >20（0.15）与超 15 文件（0.1）、修改占比 >80%（0.1）重复计分，一条在 trunk 内改了 20+ 个文件的普通提交即可拿到 0.50 ≥ 阈值，被当成 merge 跳过（原日志：`增强检测识别为merge提交 (置信度: 0.50, 方法: paths, stats)`）。现在改为强/弱证据两层：只有命中 merge 关键词（0.5）或 `svn:mergeinfo` 实际变更（0.6）才能越过阈值，弱证据（文件数、跨线路径、修改占比、自动账户）最多累计 0.35；「路径含 trunk」不再计分，改为**跨线**（trunk 与 branches/xxx 等多个线同时变化）才计分，且文件数量与变更统计不再重复计分
+- **新增 svn:mergeinfo 校验**: `svn log -v` 只能看出目录有属性变更（`svn:ignore` 等普通属性同样带 prop-mods），因此对候选目录比对 r(N-1) 与 rN 的 `svn:mergeinfo` 值，值有变化才判定为合并；无 merge 关键词的真实合并（如提交信息只写「sync branch work」）也能正确识别，读取失败时按「不是合并」处理（宁愿多审一次也不误跳过）
+- **明确 merge 关键词的消息在默认阈值下不再漏检**: 消息维度权重由 0.4 提高到 0.5，此前 0.4 < 推荐阈值 0.45，导致「Merged branch xxx」这类最典型的 merge 被漏检
+- **仓库级「启用增强 Merge 检测」开关标签与实际行为不符（会静默跳过审查）**: SVN 仓库编辑表单中的该勾选框实际绑定的是 `enable_merge_review`（是否审查 merge 提交），语义相反——用户取消勾选想「关闭增强检测」，实际会写入 `enable_merge_review=false`，导致该仓库识别出的 merge 提交**跳过 AI 审查**；勾选时增强检测也永远不会运行。现改为「**审查 Merge 提交**」并补充说明，全局阈值滑块 help 也注明「检测仅在仓库关闭 merge 审查时才执行」
+- **历史 revision 的远程文件读取失败（Excel 配置表审查读不到内容）**: `svn cat -r N URL` 中的 `-r` 只是操作版本，URL 仍按 peg revision（默认 HEAD）定位；当被审查提交里的文件在**后续提交中已被删除/移动**时，HEAD 上已不存在，svn 直接报 `W160013 File not found: revision <HEAD>`（日志上表现为审查 r82372 却提示 revision 82373 路径不存在），导致 Excel 配置表新旧版本都读不到、审查降级。现在远程读取统一给 URL 附加 peg revision（`URL@N`；`svn diff` 用较新的 revision2），文件即使已在 HEAD 删除也能正常读取历史内容；覆盖 Excel 审查新旧版本、Agentic `read_excel_file`/`read_file` 以及逐文件 diff 回退链路
+
+### ♻️ 重构
+- **merge 检测仅在需要跳过时执行**: merge 检测的唯一用途是决定是否跳过审查（仓库配置 `enable_merge_review: false` 时），此前默认配置下检测也会运行——既白跑 svn:mergeinfo 远程比对，又输出「识别为merge提交」日志让人误以为提交被跳过了（实际照常审查）。现在先查 `enable_merge_review` 短路，默认配置零开销、零误导日志
+- **统一为单一 merge 检测（移除传统检测与 `USE_ENHANCED_MERGE_DETECTION` 开关）**: 原设计有「传统（仅消息关键词）/ 增强（多维度）」两套算法及二选一开关，关闭开关时只看消息关键词，与标准 SVN 布局下大量普通提交的实际场景不符，容易漏检隐式合并。现在只保留一套检测：`should_skip_merge_commit` 双实现合并为单一入口，开关分发逻辑一并删除；UI 移除该复选框（仅保留阈值滑块），配置概览与 `.env.dist` 同步移除该键（旧 `.env` 中的残留键不再被读取，无兼容问题）。相关函数重命名：`is_merge_commit_enhanced` → `detect_merge`（完整检测），`is_merge_commit` → `message_indicates_merge`（仅消息维度）
+- **自动化账户判定按词元匹配**: 此前 `'ci' in author` 子串判断会误伤 cindy/garcia 等真人账号白拿 0.1 置信度，现按词元精确匹配（gitlab-ci、jenkins 等正常命中）
+- **检测逻辑结构化**: merge 关键词正则预编译（不再每次检测重建 29 条正则）；各维度权重/阈值提取为命名常量；路径/统计/作者维度拆分为独立函数；作者维度检测方法名由 `time` 更正为 `author`
+
 ## [v2.2.4] - 2026-11-25
 
 ### 🐛 修复

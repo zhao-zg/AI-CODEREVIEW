@@ -342,5 +342,123 @@ class TestGetCommitDiffBatch(TestCase):
         self.assertEqual(changes, [])
 
 
+class TestPegRevisionOnRemoteReads(TestCase):
+    """
+    读取历史 revision 的远程文件时必须给 URL 附加 peg revision（URL@N）。
+
+    svn cat/diff 的 `-r N` 只是操作版本，URL 定位默认用 HEAD（peg）。若文件在
+    N 之后被删除/移动，HEAD 上已不存在，会报
+    "File not found: revision <HEAD>, path ..."，导致历史提交（如已删除的 Excel
+    配置表）读不到内容。
+    """
+
+    def setUp(self):
+        self.handler = SVNHandler.__new__(SVNHandler)
+        self.handler.svn_username = None
+        self.handler.svn_password = None
+        self.handler.svn_local_path = '/tmp/fake_svn_wc'
+        self.handler.svn_remote_url = 'svn://host/projectx/d4'
+        self.handler.svn_repo_root_url = 'svn://host/projectx'
+
+    @patch('biz.svn.svn_handler.subprocess.run')
+    def test_svn_cat_bytes_pins_peg_revision(self, mock_run):
+        mock_result = MagicMock()
+        mock_result.stdout = b'xlsx-bytes'
+        mock_result.stderr = b''
+        mock_result.returncode = 0
+        mock_run.return_value = mock_result
+
+        data = self.handler.svn_cat_bytes('/d4/docs/database/release/CivilWar.xlsx', '82372')
+
+        self.assertEqual(data, b'xlsx-bytes')
+        command = mock_run.call_args[0][0]
+        self.assertEqual(command[command.index('-r') + 1], '82372')
+        self.assertEqual(
+            command[command.index('-r') + 2],
+            'svn://host/projectx/d4/docs/database/release/CivilWar.xlsx@82372',
+        )
+
+    @patch.object(SVNHandler, '_is_supported_file', return_value=True)
+    @patch.object(SVNHandler, '_resolve_safe_path', return_value='/tmp/fake_svn_wc/src/a.py')
+    @patch.object(SVNHandler, '_run_svn_command')
+    def test_read_working_copy_file_pins_peg_revision(self, mock_run, _mock_resolve, _mock_supported):
+        mock_run.return_value = ('print(1)\n', '', 0)
+
+        content = self.handler.read_working_copy_file('src/a.py', revision='100')
+
+        self.assertEqual(content, 'print(1)\n')
+        command = mock_run.call_args[0][0]
+        self.assertEqual(command[command.index('-r') + 1], '100')
+        self.assertEqual(command[command.index('-r') + 2], 'svn://host/projectx/d4/src/a.py@100')
+
+    @patch.object(SVNHandler, '_run_svn_command')
+    def test_get_file_content_pins_peg_revision(self, mock_run):
+        mock_run.return_value = ('line1\nline2', '', 0)
+
+        content = self.handler._get_file_content('/d4/src/a.py', '100')
+
+        self.assertEqual(content, '+line1\n+line2')
+        command = mock_run.call_args[0][0]
+        self.assertIn('svn://host/projectx/d4/src/a.py@100', command)
+
+    @patch.object(SVNHandler, '_run_svn_command')
+    def test_get_file_diff_pins_peg_revision_at_newer_revision(self, mock_run):
+        mock_run.return_value = ('', '', 0)
+
+        self.handler.get_file_diff('/d4/src/a.py', '99', '100')
+
+        command = mock_run.call_args[0][0]
+        self.assertIn('svn://host/projectx/d4/src/a.py@100', command)
+
+
+class TestHasMergeinfoChange(TestCase):
+    """svn:mergeinfo 校验：只有属性值在 rN 相对 r(N-1) 发生变化才算合并。"""
+
+    def setUp(self):
+        self.handler = SVNHandler.__new__(SVNHandler)
+        self.handler.svn_username = None
+        self.handler.svn_password = None
+        self.handler.svn_repo_root_url = 'svn://host/projectx'
+
+    @patch.object(SVNHandler, '_get_mergeinfo_property')
+    def test_mergeinfo_added_is_merge(self, mock_prop):
+        mock_prop.side_effect = ['/branches/dev:3-4', '']
+
+        self.assertTrue(self.handler.has_mergeinfo_change('/d4/trunk', '105'))
+        self.assertEqual(mock_prop.call_count, 2)
+        self.assertEqual(mock_prop.call_args_list[0].args[1], '105')
+        self.assertEqual(mock_prop.call_args_list[1].args[1], '104')
+
+    @patch.object(SVNHandler, '_get_mergeinfo_property')
+    def test_unchanged_mergeinfo_is_not_merge(self, mock_prop):
+        mock_prop.side_effect = ['/branches/dev:3-4', '/branches/dev:3-4']
+
+        self.assertFalse(self.handler.has_mergeinfo_change('/d4/trunk', '105'))
+
+    @patch.object(SVNHandler, '_get_mergeinfo_property')
+    def test_missing_mergeinfo_is_not_merge(self, mock_prop):
+        # 目录只有 svn:ignore 之类的属性变更时，propget 读不到 svn:mergeinfo
+        mock_prop.return_value = None
+
+        self.assertFalse(self.handler.has_mergeinfo_change('/d4/trunk', '105'))
+        self.assertEqual(mock_prop.call_count, 1)
+
+    @patch.object(SVNHandler, '_get_mergeinfo_property')
+    def test_invalid_revision_is_not_merge(self, mock_prop):
+        self.assertFalse(self.handler.has_mergeinfo_change('/d4/trunk', 'HEAD'))
+        mock_prop.assert_not_called()
+
+    @patch.object(SVNHandler, '_run_svn_command')
+    def test_propget_command_uses_peg_revision(self, mock_run):
+        mock_run.return_value = ('/branches/dev:3-4\n', '', 0)
+
+        value = self.handler._get_mergeinfo_property('svn://host/projectx/d4/trunk', '105')
+
+        self.assertEqual(value, '/branches/dev:3-4')
+        command = mock_run.call_args[0][0]
+        self.assertEqual(command[:3], ['svn', 'propget', 'svn:mergeinfo'])
+        self.assertIn('svn://host/projectx/d4/trunk@105', command)
+
+
 if __name__ == '__main__':
     main()

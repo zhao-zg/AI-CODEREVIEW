@@ -556,7 +556,7 @@ CONFIG_CATEGORIES = {
                 "MERGE_REVIEW_ONLY_PROTECTED_BRANCHES_ENABLED"],
     "🐙 GitHub": ["GITHUB_URL", "GITHUB_ACCESS_TOKEN"],
     "📂 SVN": ["SVN_REVIEW_ENABLED", "SVN_CHECK_CRONTAB", "SVN_CHECK_LIMIT", "SVN_REPOSITORIES",
-             "USE_ENHANCED_MERGE_DETECTION", "MERGE_DETECTION_THRESHOLD"],
+             "MERGE_DETECTION_THRESHOLD"],
     "🔔 通知推送": ["NOTIFICATION_MODE", "DINGTALK_ENABLED", "DINGTALK_WEBHOOK_URL",
                 "WECOM_ENABLED", "WECOM_WEBHOOK_URL", "FEISHU_ENABLED", "FEISHU_WEBHOOK_URL",
                 "EXTRA_WEBHOOK_ENABLED", "EXTRA_WEBHOOK_URL"],
@@ -822,8 +822,11 @@ def _render_svn_repo_form(idx, repo, is_new=False):
         merge_raw = repo.get("enable_merge_review", True)
         if isinstance(merge_raw, str):
             merge_raw = merge_raw.lower() in ("1", "true", "yes")
-        enable_merge = st.checkbox("启用增强 Merge 检测", value=merge_raw,
-                                   key=f"{prefix}merge", help="对该仓库启用/停用增强 Merge 检测")
+        # 注意：此项控制「是否审查 merge 提交」，与检测逻辑无关。
+        # 默认勾选 = merge 提交照常审查，此时不会执行任何 merge 检测。
+        enable_merge = st.checkbox("审查 Merge 提交", value=merge_raw,
+                                   key=f"{prefix}merge",
+                                   help="取消勾选后，该仓库识别出的 merge 提交将跳过 AI 审查")
 
     if st.button("✅ 添加仓库" if is_new else "✅ 保存修改", type="primary", key=f"{prefix}save",
                  use_container_width=True):
@@ -1377,22 +1380,16 @@ def env_management_page():
                     help="对应 svn diff -U 参数，调大可让AI看到更完整的函数体"
                 )
 
-                st.markdown("**🔍 增强 Merge 检测**")
-                col_merge1, col_merge2 = st.columns([1, 2])
-                with col_merge1:
-                    use_enhanced_merge = st.checkbox(
-                        "启用增强 Merge 检测",
-                        value=env_config.get("USE_ENHANCED_MERGE_DETECTION", "0") == "1",
-                        help="多维度检测算法，比仅匹配提交信息关键字更准确"
-                    )
-                with col_merge2:
-                    merge_threshold = st.slider(
-                        "检测置信度阈值",
-                        min_value=0.1, max_value=1.0,
-                        value=_env_float(env_config, "MERGE_DETECTION_THRESHOLD", 0.45),
-                        step=0.05,
-                        help="≤0.4 宽松 / 0.4~0.6 平衡 / >0.6 严格，推荐 0.4~0.5"
-                    )
+                st.markdown("**🔍 Merge 检测**")
+                merge_threshold = st.slider(
+                    "检测置信度阈值",
+                    min_value=0.1, max_value=1.0,
+                    value=_env_float(env_config, "MERGE_DETECTION_THRESHOLD", 0.45),
+                    step=0.05,
+                    help="≤0.4 宽松 / 0.4~0.6 平衡 / >0.6 严格，推荐 0.4~0.5。"
+                         "检测仅在仓库「审查 Merge 提交」关闭时执行"
+                         "（默认所有 merge 都审查，无需检测）"
+                )
 
                 # 解析已保存的SVN仓库配置（供下方「SVN 仓库管理」区块初始化使用）
                 current_svn_config = env_config.get("SVN_REPOSITORIES", "[]")
@@ -1621,7 +1618,6 @@ def env_management_page():
                 "SVN_CHECK_CRONTAB": svn_check_crontab,
                 "SVN_CHECK_LIMIT": str(svn_check_limit),
                 "SVN_REPOSITORIES": svn_config_final,
-                "USE_ENHANCED_MERGE_DETECTION": "1" if use_enhanced_merge else "0",
                 "MERGE_DETECTION_THRESHOLD": str(round(merge_threshold, 2)),
 
                 # 通知推送
