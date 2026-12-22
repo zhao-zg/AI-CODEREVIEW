@@ -961,6 +961,359 @@ def _clear_prompt_editor_state():
         del st.session_state[k]
 
 
+# ============================ 项目审查规则管理 ============================
+
+PROJECT_RULES_FILE = "conf/project_rules.yml"
+PROJECT_RULES_DIST_FILE = "conf_templates/project_rules.yml"
+PROJECT_RULES_DIR = "conf/project_rules"
+PROJECT_RULES_DIST_DIR = "conf_templates/project_rules"
+
+COMPLIANCE_CHECK_OPTIONS = [
+    ("typo", "错别字"),
+    ("traditional", "繁体字（应统一为简体）"),
+    ("dirty_char", "脏字符 / 日文假名残留"),
+]
+
+
+def _load_project_rules_config():
+    """读取 conf/project_rules.yml；不存在/解析失败时回退 conf_templates/ 默认配置"""
+    import yaml
+    for path in (PROJECT_RULES_FILE, PROJECT_RULES_DIST_FILE):
+        try:
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as f:
+                    data = yaml.safe_load(f) or {}
+                if isinstance(data, dict):
+                    return data
+        except Exception:
+            continue
+    return {}
+
+
+def _save_project_rules_config(config):
+    """保存项目规则配置，写盘前自动备份到 project_rules.yml.backup"""
+    import shutil
+    import yaml
+    os.makedirs(os.path.dirname(PROJECT_RULES_FILE), exist_ok=True)
+    if os.path.exists(PROJECT_RULES_FILE):
+        shutil.copy2(PROJECT_RULES_FILE, PROJECT_RULES_FILE + ".backup")
+    with open(PROJECT_RULES_FILE, "w", encoding="utf-8") as f:
+        yaml.dump(config or {}, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    return True
+
+
+def _find_project_rule_file(project_name):
+    """查找 conf/project_rules/<项目>.yml|.yaml|.json 独立规则文件"""
+    for ext in (".yml", ".yaml", ".json"):
+        candidate = os.path.join(PROJECT_RULES_DIR, f"{project_name}{ext}")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _read_rule_file(path):
+    import yaml
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = yaml.safe_load(f) if path.lower().endswith((".yml", ".yaml")) else json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_rule_file(path, config):
+    import shutil
+    import yaml
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.exists(path):
+        shutil.copy2(path, path + ".backup")
+    with open(path, "w", encoding="utf-8") as f:
+        if path.lower().endswith(".json"):
+            json.dump(config or {}, f, ensure_ascii=False, indent=2)
+        else:
+            yaml.dump(config or {}, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+    return True
+
+
+def _safe_project_filename(name):
+    """把项目名规范为可用作术语表/规则文件名的安全名称（防目录穿越）"""
+    import re
+    safe = re.sub(r'[\\/:*?"<>|\s]+', "_", str(name or "").strip()).strip("._")
+    return safe
+
+
+def _list_template_glossary_files():
+    """列出 conf_templates/project_rules 下可下载的示例术语表文件"""
+    if not os.path.isdir(PROJECT_RULES_DIST_DIR):
+        return []
+    files = []
+    for fname in sorted(os.listdir(PROJECT_RULES_DIST_DIR)):
+        path = os.path.join(PROJECT_RULES_DIST_DIR, fname)
+        if os.path.isfile(path) and fname.lower().endswith((".xlsx", ".xls", ".csv")):
+            files.append(path)
+    return files
+
+
+def _format_term_rules_lines(term_rules):
+    """把配置中的 term_rules 转为多行文本 `错误叫法 => 正确叫法 | 说明`"""
+    lines = []
+    if not isinstance(term_rules, list):
+        return lines
+    for item in term_rules:
+        if isinstance(item, str):
+            lines.append(item)
+        elif isinstance(item, dict):
+            wrong = item.get("wrong", item.get("wrong_names", item.get("old",
+                    item.get("old_names", item.get("from", item.get("error", ""))))))
+            correct = item.get("correct", item.get("correct_names", item.get("right",
+                    item.get("new", item.get("to", item.get("concept", ""))))))
+            if isinstance(wrong, (list, tuple)):
+                wrong = "/".join(str(w).strip() for w in wrong if str(w).strip())
+            if isinstance(correct, (list, tuple)):
+                correct = "/".join(str(c).strip() for c in correct if str(c).strip())
+            wrong, correct = str(wrong).strip(), str(correct).strip()
+            if wrong and correct:
+                meaning = str(item.get("meaning", item.get("note", "")) or "").strip()
+                lines.append(f"{wrong} => {correct}" + (f" | {meaning}" if meaning else ""))
+    return lines
+
+
+def _render_project_rules_tab():
+    """项目审查规则管理：查看各项目规则概况，编辑中文合规开关、术语规则、附加提示，上传术语表"""
+    import pandas as pd
+    try:
+        from biz.rules import available_projects_with_rules, rules_summary, load_project_rules
+    except Exception as e:
+        st.error(f"❌ 加载项目规则模块失败: {e}")
+        return
+
+    rules_config = _load_project_rules_config()
+    projects_map = rules_config.get("projects")
+    if not isinstance(projects_map, dict):
+        projects_map = {}
+    try:
+        available = available_projects_with_rules()
+    except Exception:
+        available = []
+    project_names = []
+    for name in list(projects_map.keys()) + list(available):
+        name = str(name)
+        if name and name not in project_names:
+            project_names.append(name)
+
+    st.caption("按项目配置「概念包装 / 术语用词」与「中文合规」规则，审查时自动注入提示词；"
+               "Agentic 审查还会注册 `check_project_rules` 工具供 AI 主动查询。")
+    st.caption("规则来源：`conf/project_rules.yml` 的 `projects.<项目>`、`conf/project_rules/<项目>.yml`、"
+               "`conf/project_rules/<项目>.xlsx/.csv`（术语表）；多个来源自动合并。")
+
+    try:
+        summary = rules_summary()
+        summary_projects = summary.get("projects") or {}
+    except Exception as e:
+        summary_projects = {}
+        st.warning(f"⚠️ 读取项目规则概况失败: {e}")
+
+    rows = []
+    for name in project_names:
+        info = summary_projects.get(name) or {}
+        rows.append({
+            "项目": name,
+            "状态": "✅ 已启用" if info.get("enabled") else "⚪ 未启用 / 无有效规则",
+            "术语规则": info.get("term_rules", 0),
+            "错误叫法数": info.get("term_wrong_names", 0),
+            "中文合规": "✅ 开启" if info.get("chinese_compliance") else "—",
+            "附加提示": "有" if info.get("extra_prompt") else "—",
+            "规则来源": "、".join(os.path.basename(s) for s in (info.get("sources") or [])) or "—",
+        })
+    if rows:
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+    else:
+        st.info("尚未配置任何项目规则。可在下方新建项目，或在 `conf/project_rules/` 放置 `<项目>.yml` / `<项目>.xlsx`。")
+
+    st.markdown("---")
+    select_options = project_names + ["（新建项目）"]
+    selected = st.selectbox("选择要编辑的项目", select_options, key="project_rules_select")
+    if selected == "（新建项目）":
+        project_name = st.text_input(
+            "新项目名称（需与 webhook 的 project_name 或 SVN 仓库 name 一致）",
+            key="project_rules_new_name",
+        ).strip()
+    else:
+        project_name = selected
+
+    if not project_name:
+        st.info("请选择或输入项目名称后再编辑规则。")
+        return
+
+    safe_name = _safe_project_filename(project_name)
+    if safe_name != project_name:
+        st.warning(f"⚠️ 项目名包含特殊字符，文件/术语表会使用安全文件名 `{safe_name}`（规则配置 key 仍为 `{project_name}`）。")
+
+    project_file = _find_project_rule_file(project_name) if safe_name == project_name else None
+    if project_file:
+        raw_cfg = _read_rule_file(project_file)
+        target_desc = f"独立规则文件 {project_file}"
+    else:
+        raw_cfg = projects_map.get(project_name) if isinstance(projects_map.get(project_name), dict) else {}
+        target_desc = f"全局配置 {PROJECT_RULES_FILE} → projects.{project_name}"
+
+    try:
+        effective = load_project_rules(project_name)
+    except Exception as e:
+        effective = None
+        st.warning(f"⚠️ 加载项目「{project_name}」当前规则失败: {e}")
+
+    with st.expander(f"当前生效规则（{project_name}）", expanded=bool(effective and not effective.is_empty)):
+        if effective is None or effective.is_empty:
+            st.caption("该项目暂无生效的术语 / 中文合规 / 附加提示规则。")
+        else:
+            st.caption(
+                f"状态: {'启用' if effective.enabled and not effective.is_empty else '未启用'} | "
+                f"术语规则 {len(effective.terms)} 条 | "
+                f"中文合规 {'开启' if effective.has_chinese_compliance else '关闭'} | "
+                f"来源: {'、'.join(os.path.basename(s) for s in effective.sources) or '—'}"
+            )
+            if effective.terms:
+                term_rows = [
+                    {
+                        "正确叫法": r.correct_display,
+                        "错误 / 旧叫法": r.wrong_display or "—",
+                        "含义 / 备注": r.meaning or "—",
+                        "来源": r.source or "—",
+                    }
+                    for r in effective.terms
+                ]
+                st.dataframe(pd.DataFrame(term_rows), use_container_width=True, hide_index=True, height=260)
+
+    st.caption(f"保存目标：{target_desc}（保存前自动备份为 .backup）")
+
+    compliance_cfg = raw_cfg.get("chinese_compliance")
+    if isinstance(compliance_cfg, dict):
+        cc_enabled = bool(compliance_cfg.get("enabled", True))
+        raw_checks = compliance_cfg.get("checks")
+        if isinstance(raw_checks, str):
+            raw_checks = [c.strip() for c in raw_checks.replace(",", " ").split() if c.strip()]
+        cc_checks = [c[0] for c in COMPLIANCE_CHECK_OPTIONS
+                     if not raw_checks or c[0] in raw_checks or c[1].split("（")[0] in raw_checks]
+    elif compliance_cfg is None:
+        cc_enabled = False
+        cc_checks = [c[0] for c in COMPLIANCE_CHECK_OPTIONS]
+    else:
+        cc_enabled = bool(compliance_cfg)
+        cc_checks = [c[0] for c in COMPLIANCE_CHECK_OPTIONS]
+
+    col_rule1, col_rule2 = st.columns(2)
+    with col_rule1:
+        enabled = st.checkbox("启用该项目规则", value=bool(raw_cfg.get("enabled", True)),
+                              key=f"project_rules_enabled_{project_name}")
+        cc_enabled = st.checkbox("启用中文合规检查（错别字 / 繁体字 / 脏字符）", value=cc_enabled,
+                                 key=f"project_rules_cc_{project_name}")
+    with col_rule2:
+        cc_checks = st.multiselect(
+            "中文合规检查项",
+            [c[0] for c in COMPLIANCE_CHECK_OPTIONS],
+            default=cc_checks,
+            format_func=lambda k: dict(COMPLIANCE_CHECK_OPTIONS).get(k, k),
+            key=f"project_rules_checks_{project_name}",
+            disabled=not cc_enabled,
+        )
+
+    term_rules_text = st.text_area(
+        "概念包装 / 术语用词规则（每行 `错误叫法 => 正确叫法`，支持 /、->、→、=，正确叫法可用 / 分隔多个；`|` 后可写备注）",
+        value="\n".join(_format_term_rules_lines(raw_cfg.get("term_rules"))),
+        height=180,
+        key=f"project_rules_terms_{project_name}",
+        placeholder="计策点 => 文化值\n文明树/文明特征 => 文明天赋 | 旧称",
+    )
+    extra_prompt = st.text_area(
+        "附加审查提示（可选，拼进 system prompt）",
+        value=str(raw_cfg.get("extra_prompt", "") or ""),
+        height=100,
+        key=f"project_rules_extra_{project_name}",
+    )
+
+    if st.button("💾 保存项目规则", type="primary", key="project_rules_save_btn"):
+        if not safe_name:
+            st.error("❌ 项目名称无效，无法保存")
+        else:
+            term_lines = [line.strip() for line in (term_rules_text or "").splitlines()
+                          if line.strip() and not line.strip().startswith("#")]
+            new_cfg = dict(raw_cfg or {})
+            new_cfg["enabled"] = bool(enabled)
+            new_cfg["chinese_compliance"] = {
+                "enabled": bool(cc_enabled),
+                "checks": list(cc_checks),
+            }
+            if term_lines:
+                new_cfg["term_rules"] = term_lines
+            else:
+                new_cfg.pop("term_rules", None)
+            if (extra_prompt or "").strip():
+                new_cfg["extra_prompt"] = extra_prompt.strip()
+            else:
+                new_cfg.pop("extra_prompt", None)
+            try:
+                if project_file:
+                    _write_rule_file(project_file, new_cfg)
+                    saved_path = project_file
+                else:
+                    latest_config = _load_project_rules_config()
+                    latest_projects = latest_config.get("projects")
+                    if not isinstance(latest_projects, dict):
+                        latest_projects = {}
+                    latest_projects[project_name] = new_cfg
+                    latest_config["projects"] = latest_projects
+                    _save_project_rules_config(latest_config)
+                    saved_path = PROJECT_RULES_FILE
+                st.success(f"✅ 已保存项目「{project_name}」规则到 {saved_path}")
+            except Exception as e:
+                st.error(f"❌ 保存项目规则失败: {e}")
+
+    st.markdown("---")
+    st.markdown("**📚 术语表上传（Excel / CSV）**")
+    st.caption("A 列为正确概念（可用 / 分隔多个正确叫法），B 列为含义/备注；备注中的「旧称呼 / 错误称呼 / 已统一为」"
+               "等表述会自动识别为错误叫法。上传后保存为 `conf/project_rules/<项目>.xlsx/.csv`，审查时自动加载。")
+    uploaded = st.file_uploader(
+        "上传术语表文件（.xlsx / .xls / .csv）",
+        type=["xlsx", "xls", "csv"],
+        key=f"project_rules_glossary_{project_name}",
+    )
+    if uploaded is not None and st.button("📤 保存术语表", key="project_rules_glossary_save_btn"):
+        ext = os.path.splitext(uploaded.name)[1].lower()
+        if ext not in (".xlsx", ".xls", ".csv"):
+            st.error("❌ 仅支持 .xlsx / .xls / .csv 术语表")
+        else:
+            try:
+                os.makedirs(PROJECT_RULES_DIR, exist_ok=True)
+                target_path = os.path.join(PROJECT_RULES_DIR, f"{safe_name}{ext}")
+                with open(target_path, "wb") as f:
+                    f.write(uploaded.getvalue())
+                st.success(f"✅ 已保存术语表到 {target_path}，下次审查自动生效")
+            except Exception as e:
+                st.error(f"❌ 保存术语表失败: {e}")
+
+    template_files = _list_template_glossary_files()
+    if template_files:
+        with st.expander("📥 下载示例术语表（A 列概念 / B 列含义备注）", expanded=False):
+            for path in template_files:
+                try:
+                    with open(path, "rb") as f:
+                        st.download_button(
+                            f"下载 {os.path.basename(path)}",
+                            data=f.read(),
+                            file_name=os.path.basename(path),
+                            key=f"project_rules_tpl_dl_{name_safe_key(os.path.basename(path))}",
+                        )
+                except Exception as e:
+                    st.caption(f"读取示例术语表 {os.path.basename(path)} 失败: {e}")
+
+
+def name_safe_key(text):
+    """把任意名称转为 Streamlit widget key 可用的安全字符串"""
+    import re
+    return re.sub(r"[^0-9A-Za-z_]+", "_", str(text or ""))
+
+
 def env_management_page():
     """配置管理页面"""
     import pandas as pd
@@ -983,7 +1336,7 @@ def env_management_page():
     _render_config_summary(env_config)
     st.markdown("---")
 
-    tab1, tab2, tab3 = st.tabs(["🎛️ 系统配置", "📋 配置总览", "🔧 配置模板"])
+    tab1, tab2, tab3, tab4 = st.tabs(["🎛️ 系统配置", "📋 配置总览", "🔧 配置模板", "📐 项目规则"])
 
     with tab1:
         st.caption("配置按模块分组，在下方标签页中填写，完成后点击底部「💾 保存系统配置」统一保存并生效。")
@@ -1985,6 +2338,9 @@ def env_management_page():
                             st.error("❌ 重置配置失败")
                     except Exception as e:
                         st.error(f"❌ 重置配置失败: {e}")
+
+    with tab4:
+        _render_project_rules_tab()
 
 def check_service_status():
     """检查各个服务的运行状态（单服务架构）"""

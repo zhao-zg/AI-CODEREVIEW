@@ -86,13 +86,53 @@ _TEXT_PROTOCOL_INSTRUCTIONS = """
 class AgenticCodeReviewer(BatchCodeReviewer):
     """在 BatchCodeReviewer 的分批/合并框架上，为每一批审查增加工具调用能力。"""
 
-    def __init__(self, tool_context: Optional[Dict[str, Callable]] = None):
-        super().__init__()
+    def __init__(self, tool_context: Optional[Dict[str, Callable]] = None, project_name: str = None):
+        super().__init__(project_name=project_name)
         # 使用专门的 agentic prompt（在核心原则/评分标准基础上增加工具使用说明），
         # 评分标准与 code_review_batch_prompt 保持一致，确保口径统一。
         self.prompts = self._load_prompts("code_review_agentic_prompt", get_env_with_default("REVIEW_STYLE"))
-        self.tool_context = tool_context or {}
+        self.tool_context = dict(tool_context or {})
+        # 项目规则工具：未配置任何规则时不注册，不影响现有行为。
+        self._rules_tool_enabled = False
+        if project_name:
+            try:
+                from biz.rules import RULE_TOOL_NAME, build_rules_tool_context
+                rules_tools = build_rules_tool_context(project_name)
+                if rules_tools:
+                    self.tool_context.update(rules_tools)
+                    self._rules_tool_enabled = RULE_TOOL_NAME in self.tool_context
+            except Exception as e:
+                logger.warning(f"加载项目「{project_name}」规则工具失败: {e}")
+        self.tools_schema = self._build_tools_schema()
         self.max_tool_rounds = get_env_int("AGENTIC_REVIEW_MAX_TOOL_ROUNDS", 5)
+
+    def _build_tools_schema(self) -> List[Dict[str, Any]]:
+        """根据已注册的工具上下文构造本次审查可用的工具 schema 列表。"""
+        schema = [item for item in TOOLS_SCHEMA
+                  if item.get("function", {}).get("name") in self.tool_context]
+        if self._rules_tool_enabled:
+            from biz.rules import get_rules_tool_schema
+            schema.append(get_rules_tool_schema())
+        return schema
+
+    def _build_rules_tool_prompt_line(self) -> str:
+        """规则工具用于文本协议/提示词注入的一行工具说明；未启用时返回空串。"""
+        if not self._rules_tool_enabled:
+            return ""
+        from biz.rules import RULE_TOOL_NAME, rules_tool_prompt
+        return "- " + rules_tool_prompt(RULE_TOOL_NAME).lstrip("- ")
+
+    def _augment_system_for_rules(self, system_message: Dict[str, Any],
+                                  diffs_text: str, commits_text: str) -> Dict[str, Any]:
+        """把项目规则说明拼进 system prompt（未配置规则时不改动）。"""
+        rules_context = self._build_project_rules_context(diffs_text, commits_text)
+        if not rules_context:
+            return system_message
+        message = dict(system_message)
+        snippet = rules_context.get("system_snippet") or ""
+        if snippet:
+            message["content"] = (message.get("content") or "") + "\n\n" + snippet
+        return message
 
     def review_code(self, diffs_text: str, commits_text: str = "") -> str:
         """审查一批代码；若未提供工具上下文，自动降级为普通单轮审查。"""
@@ -114,7 +154,9 @@ class AgenticCodeReviewer(BatchCodeReviewer):
     def _run_native_tools_loop(self, diffs_text: str, commits_text: str) -> str:
         """原生 function calling 路径（openai/deepseek/qwen/zhipuai 等 supports_tools=True 的客户端）。"""
         messages: List[Dict[str, Any]] = [
-            self.prompts["system_message"],
+            self._augment_system_for_rules(
+                dict(self.prompts["system_message"]), diffs_text, commits_text
+            ),
             {
                 "role": "user",
                 "content": self.prompts["user_message"]["content"].format(
@@ -124,7 +166,7 @@ class AgenticCodeReviewer(BatchCodeReviewer):
         ]
 
         for round_idx in range(self.max_tool_rounds):
-            response = self.client.completions_with_tools(messages, TOOLS_SCHEMA)
+            response = self.client.completions_with_tools(messages, self.tools_schema)
             tool_calls = response.get("tool_calls") or []
             if not tool_calls:
                 return response.get("content") or ""
@@ -169,6 +211,10 @@ class AgenticCodeReviewer(BatchCodeReviewer):
         """
         system_message = dict(self.prompts["system_message"])
         system_message["content"] = system_message["content"] + _TEXT_PROTOCOL_INSTRUCTIONS
+        rules_line = self._build_rules_tool_prompt_line()
+        if rules_line:
+            system_message["content"] = system_message["content"] + rules_line + "\n"
+        system_message = self._augment_system_for_rules(system_message, diffs_text, commits_text)
         messages: List[Dict[str, Any]] = [
             system_message,
             {
@@ -237,6 +283,8 @@ class AgenticCodeReviewer(BatchCodeReviewer):
                 return handler(arguments.get("file_path", "")) or "文件内容为空"
             elif name == "search_code":
                 return handler(arguments.get("query", ""), arguments.get("max_results", 20)) or "未找到匹配结果"
+            elif name == "check_project_rules":
+                return handler(arguments) or "未获取到规则信息"
             return f"错误: 未实现的工具 '{name}'"
         except Exception as e:
             logger.warning(f"工具调用执行失败 ({name}): {e}")

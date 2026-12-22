@@ -108,8 +108,8 @@ def _is_excel_ai_error(result: str) -> bool:
 class ExcelReviewer(BaseReviewer):
     """Excel 配置表审查器：规则预检结果 + 文本化表内容 → LLM 语义审查"""
 
-    def __init__(self):
-        super().__init__("excel_review_prompt")
+    def __init__(self, project_name: Optional[str] = None):
+        super().__init__("excel_review_prompt", project_name=project_name)
 
     def review_code(self, diffs_text: str, commits_text: str = "") -> str:
         """满足 BaseReviewer 抽象接口；Excel 审查入口为 review_excel_file / review_excel_files"""
@@ -159,20 +159,51 @@ class ExcelReviewer(BaseReviewer):
 
     def _call_ai(self, user_content: str) -> str:
         """单次 LLM 调用（Agentic 子类覆盖为工具调用循环）"""
+        rules_context = self._build_project_rules_context(user_content, "")
         messages = [
             self.prompts["system_message"],
             {"role": "user", "content": user_content},
         ]
+        messages = self._inject_project_rules(messages, rules_context)
         return (self.call_llm(messages) or "").strip()
 
 
 class ExcelAgenticReviewer(ExcelReviewer):
     """Agentic 模式的 Excel 审查器：提供 read_excel_file 工具支持跨表引用检查"""
 
-    def __init__(self, tool_context: Optional[Dict[str, Callable]] = None):
-        super().__init__()
-        self.tool_context = tool_context or {}
+    def __init__(self, tool_context: Optional[Dict[str, Callable]] = None,
+                 project_name: Optional[str] = None):
+        super().__init__(project_name=project_name)
+        self.tool_context = dict(tool_context or {})
+        self._rules_tool_enabled = False
+        if project_name:
+            try:
+                from biz.rules import RULE_TOOL_NAME, build_rules_tool_context
+                rules_tools = build_rules_tool_context(project_name)
+                if rules_tools:
+                    self.tool_context.update(rules_tools)
+                    self._rules_tool_enabled = RULE_TOOL_NAME in self.tool_context
+            except Exception as e:
+                logger.warning(f"加载项目「{project_name}」规则工具失败: {e}")
         self.max_tool_rounds = get_env_int("AGENTIC_REVIEW_MAX_TOOL_ROUNDS", 5)
+
+    def _tools_schema(self) -> List[Dict[str, Any]]:
+        """本次审查可用的工具 schema：仅注册实际可用 handler 对应的工具。"""
+        schema = [item for item in EXCEL_TOOLS_SCHEMA
+                  if item.get("function", {}).get("name") in self.tool_context]
+        if self._rules_tool_enabled:
+            from biz.rules import get_rules_tool_schema
+            schema.append(get_rules_tool_schema())
+        return schema
+
+    def _augment_system(self, system_message: Dict[str, Any], user_content: str) -> Dict[str, Any]:
+        """注入项目规则（含提示词片段与自动扫描结果）；未配置规则时不改动。"""
+        rules_context = self._build_project_rules_context(user_content, "")
+        if not rules_context:
+            return system_message
+        message = dict(system_message)
+        message["content"] = (message.get("content") or "") + "\n\n" + (rules_context.get("system_snippet") or "")
+        return message
 
     def _call_ai(self, user_content: str) -> str:
         """工具调用循环；最终仍失败（返回错误）时降级为不带工具调用的普通审查，
@@ -192,11 +223,12 @@ class ExcelAgenticReviewer(ExcelReviewer):
     def _run_native_tools_loop(self, user_content: str) -> str:
         """原生 function calling 路径"""
         messages: List[Dict[str, Any]] = [
-            self.prompts["system_message"],
+            self._augment_system(dict(self.prompts["system_message"]), user_content),
             {"role": "user", "content": user_content},
         ]
+        tools_schema = self._tools_schema()
         for round_idx in range(self.max_tool_rounds):
-            response = self.client.completions_with_tools(messages, EXCEL_TOOLS_SCHEMA)
+            response = self.client.completions_with_tools(messages, tools_schema)
             tool_calls = response.get("tool_calls") or []
             if not tool_calls:
                 return response.get("content") or ""
@@ -226,6 +258,11 @@ class ExcelAgenticReviewer(ExcelReviewer):
 
         system_message = dict(self.prompts["system_message"])
         system_message["content"] = system_message["content"] + _TEXT_PROTOCOL_INSTRUCTIONS
+        if self._rules_tool_enabled:
+            from biz.rules import RULE_TOOL_NAME, rules_tool_prompt
+            system_message["content"] = (system_message["content"] + "- "
+                                         + rules_tool_prompt(RULE_TOOL_NAME).lstrip("- ") + "\n")
+        system_message = self._augment_system(system_message, user_content)
         messages: List[Dict[str, Any]] = [
             system_message,
             {"role": "user", "content": user_content},
@@ -266,6 +303,8 @@ class ExcelAgenticReviewer(ExcelReviewer):
                     arguments.get("sheet"),
                     arguments.get("max_rows", 100),
                 ) or "文件内容为空"
+            elif name == "check_project_rules":
+                return handler(arguments) or "未获取到规则信息"
             return f"错误: 未实现的工具 '{name}'"
         except Exception as e:
             logger.warning(f"工具调用执行失败 ({name}): {e}")
@@ -276,7 +315,8 @@ def review_excel_files(excel_files: List[Dict], commits_text: str = "",
                        agentic: bool = False,
                        tool_context: Optional[Dict[str, Callable]] = None,
                        max_rows: Optional[int] = None,
-                       max_sheets: Optional[int] = None) -> tuple:
+                       max_sheets: Optional[int] = None,
+                       project_name: Optional[str] = None) -> tuple:
     """审查多个 Excel 文件并合并报告
 
     :param excel_files: [{file_path, status, wb_new, wb_old, change_summary}]
@@ -287,7 +327,8 @@ def review_excel_files(excel_files: List[Dict], commits_text: str = "",
     """
     if not excel_files:
         return "无需要审查的配置表", 0
-    reviewer = ExcelAgenticReviewer(tool_context=tool_context) if agentic else ExcelReviewer()
+    reviewer = (ExcelAgenticReviewer(tool_context=tool_context, project_name=project_name)
+                if agentic else ExcelReviewer(project_name=project_name))
     reports: List[str] = []
     file_scores: List[int] = []
     for f in excel_files:

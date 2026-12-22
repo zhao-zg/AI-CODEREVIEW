@@ -382,7 +382,7 @@ def _extract_excel_changes(commit: Dict) -> List[Dict]:
 
 
 def _review_excel_changes(svn_handler: SVNHandler, excel_changes: List[Dict], revision: str,
-                          commits_text: str = "") -> tuple:
+                          commits_text: str = "", project_name: str = None) -> tuple:
     """执行 Excel 配置表审查：svn cat 原始字节 → 解析 → 规则预检 → AI 语义审查。
 
     :return: (report, score)；report 为空表示无需/未能审查
@@ -439,6 +439,7 @@ def _review_excel_changes(svn_handler: SVNHandler, excel_changes: List[Dict], re
     try:
         report, score = review_excel_files(
             excel_files, commits_text=commits_text, agentic=agentic, tool_context=tool_context,
+            project_name=project_name,
         )
     except Exception as e:
         logger.error(f'Excel 配置表审查异常: {type(e).__name__}: {e}')
@@ -572,9 +573,9 @@ def process_svn_commit(svn_handler: SVNHandler, commit: Dict, svn_path: str, rep
                         ),
                         'search_code': svn_handler.search_working_copy,
                     }
-                    reviewer = AgenticCodeReviewer(tool_context=tool_context)
+                    reviewer = AgenticCodeReviewer(tool_context=tool_context, project_name=project_name)
                 else:
-                    reviewer = BatchCodeReviewer()
+                    reviewer = BatchCodeReviewer(project_name=project_name)
                 review_result = reviewer.review_in_batches(files_json, commits_text)
                 # === Agentic审查集成 END ===
                 # 无论审查结果如何（包括错误信息），都记录并处理
@@ -612,6 +613,7 @@ def process_svn_commit(svn_handler: SVNHandler, commit: Dict, svn_path: str, rep
             excel_commits_text = json.dumps(commit_info, ensure_ascii=False, indent=2)
             excel_report, excel_score = _review_excel_changes(
                 svn_handler, excel_changes, revision, excel_commits_text,
+                project_name=project_name,
             )
             if excel_report and excel_report.strip():
                 if review_result and review_result.strip() \

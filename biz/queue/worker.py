@@ -74,7 +74,7 @@ def handle_push_event(webhook_data: dict, gitlab_token: str, gitlab_url: str, gi
                     else:
                         try:
                             commits_text = ';'.join(commit.get('message', '').strip() for commit in commits)
-                            review_result = CodeReviewer().review_and_strip_code(str(changes), commits_text)
+                            review_result = CodeReviewer(project_name=project_name).review_and_strip_code(str(changes), commits_text)
                             
                             # API错误时发送评论并入库，不再直接返回
                             if is_api_error_message(review_result):
@@ -122,7 +122,7 @@ def handle_push_event(webhook_data: dict, gitlab_token: str, gitlab_url: str, gi
                 else:
                     try:
                         commits_text = ';'.join(commit.get('message', '').strip() for commit in commits)
-                        review_result = CodeReviewer().review_and_strip_code(str(changes), commits_text)
+                        review_result = CodeReviewer(project_name=project_name).review_and_strip_code(str(changes), commits_text)
                         
                         # API错误时发送评论并入库，不再直接返回
                         if is_api_error_message(review_result):
@@ -258,7 +258,7 @@ def handle_merge_request_event(webhook_data: dict, gitlab_token: str, gitlab_url
         
         review_score = 0
         try:
-            review_result = CodeReviewer().review_and_strip_code(str(changes), commits_text)
+            review_result = CodeReviewer(project_name=project_name).review_and_strip_code(str(changes), commits_text)
             
             # API错误时发送评论并入库，不再直接返回
             if is_api_error_message(review_result):
@@ -355,6 +355,7 @@ def handle_github_push_event(webhook_data: dict, github_token: str, github_url: 
         additions = 0
         deletions = 0
         review_successful = False
+        project_name = webhook_data.get('repository', {}).get('name', 'unknown')
         
         if push_review_enabled:
             # 获取PUSH的changes
@@ -369,7 +370,7 @@ def handle_github_push_event(webhook_data: dict, github_token: str, github_url: 
             if len(changes) > 0:
                 try:
                     commits_text = ';'.join(commit.get('message', '').strip() for commit in commits)
-                    review_result = CodeReviewer().review_and_strip_code(str(changes), commits_text)
+                    review_result = CodeReviewer(project_name=project_name).review_and_strip_code(str(changes), commits_text)
                     
                     # API错误时发送评论并入库，不再直接返回
                     if is_api_error_message(review_result):
@@ -398,7 +399,7 @@ def handle_github_push_event(webhook_data: dict, github_token: str, github_url: 
         # 发送事件和入库时，存储结构化diff
         ReviewService.insert_push_review_log_with_details(
             PushReviewEntity(
-                project_name=webhook_data['repository']['name'],
+                project_name=project_name,
                 author=webhook_data['sender']['login'],
                 branch=webhook_data['ref'].replace('refs/heads/', ''),
                 updated_at=int(datetime.now().timestamp()),  # 当前时间
@@ -414,7 +415,7 @@ def handle_github_push_event(webhook_data: dict, github_token: str, github_url: 
         )
 
         event_manager['push_reviewed'].send(PushReviewEntity(
-            project_name=webhook_data['repository']['name'],
+            project_name=project_name,
             author=webhook_data['sender']['login'],
             branch=webhook_data['ref'].replace('refs/heads/', ''),
             updated_at=int(datetime.now().timestamp()),  # 当前时间
@@ -478,9 +479,10 @@ def handle_github_pull_request_event(webhook_data: dict, github_token: str, gith
 
         # review 代码
         commits_text = ';'.join(commit['title'] for commit in commits)
+        github_project_name = webhook_data.get('repository', {}).get('name', 'unknown')
         
         try:
-            review_result = CodeReviewer().review_and_strip_code(str(changes), commits_text)
+            review_result = CodeReviewer(project_name=github_project_name).review_and_strip_code(str(changes), commits_text)
             
             # API错误时发送评论并入库，不再直接返回
             if is_api_error_message(review_result):

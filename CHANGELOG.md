@@ -1,5 +1,18 @@
 # 更新
 
+## [Unreleased]
+
+### 🚀 新功能
+- **按项目配置审查规则（概念包装 / 术语用词、中文合规）**:
+  - 新增 `biz/rules` 模块：`term_rules`（概念包装 / 术语用词）、`chinese_compliance`（错别字 / 繁体字 / 脏字符）、`project_rules`（`conf/project_rules.yml`、每项目独立文件、Excel/CSV 术语表自动发现与合并）、`rule_context`（规则查找、扫描结果、提示词片段与 `check_project_rules` 工具）
+  - 普通审查 / 批量审查 / Excel 审查 / Agentic 审查自动把规则说明与文本扫描结果注入 system prompt；Agentic 审查另注册 `check_project_rules` 工具，AI 可按关键词查询术语规则或对提交文本做二次扫描；未配置规则时行为不变
+  - UI「⚙️ 配置管理」新增「📐 项目规则」页签：查看各项目规则概况、编辑中文合规开关与检查项、术语规则、附加提示，上传 Excel/CSV 术语表，保存前自动备份
+  - 新增默认模板 `conf_templates/project_rules.yml`，Docker 初始化（`scripts/docker_init.py`）自动补齐 `conf/project_rules.yml` 与 `conf/project_rules/` 默认文件
+  - 文档：新增 [项目审查规则指南](docs/project_rules_guide.md)，README 与配置管理说明同步补充
+
+### ✅ 测试
+- 新增 `biz/rules/test_rules.py`，覆盖术语表解析、中文合规检查、项目规则加载合并、上下文构建、`check_project_rules` 工具与审查提示词注入
+
 ## [v2.2.5] - 2026-12-11
 
 ### 🐛 修复

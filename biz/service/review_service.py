@@ -108,6 +108,7 @@ def _retry_svn_excel_review(project_name: str, revision: str, diff_struct: dict,
         )
         report, score = _review_excel_changes(
             svn_handler, excel_changes, revision, commits_text=commit_message or '',
+            project_name=project_name,
         )
         if not report or not report.strip():
             logger.warning(f'重新AI评审: Excel 配置表审查返回空结果，回退代码审查: {revision}')
@@ -195,9 +196,9 @@ def _retry_svn_code_review(project_name: str, revision: str, diff_struct: dict,
                     ),
                     'search_code': svn_handler.search_working_copy,
                 }
-                result = AgenticCodeReviewer(tool_context=tool_context).review_in_batches(
-                    files_json, commit_message or ''
-                )
+                result = AgenticCodeReviewer(
+                    tool_context=tool_context, project_name=project_name,
+                ).review_in_batches(files_json, commit_message or '')
                 if result and result.strip() and not is_api_error_message(result):
                     return result, CodeReviewer.parse_review_score(result)
                 logger.warning(f'重新AI评审 Agentic 代码审查结果异常，降级普通审查: '
@@ -210,7 +211,7 @@ def _retry_svn_code_review(project_name: str, revision: str, diff_struct: dict,
                            f'Agentic 代码审查降级为普通分批审查')
 
     # 普通（非 Agentic，或 Agentic 降级）
-    result = BatchCodeReviewer().review_in_batches(files_json, commit_message or '')
+    result = BatchCodeReviewer(project_name=project_name).review_in_batches(files_json, commit_message or '')
     if result and result.strip():
         if is_api_error_message(result):
             return result, 0
@@ -810,7 +811,7 @@ class ReviewService:
                 
                 # 执行AI审查
                 diff_struct = json.loads(file_details)
-                new_review_result = CodeReviewer().review_and_strip_code(
+                new_review_result = CodeReviewer(project_name=project_name).review_and_strip_code(
                     json.dumps(diff_struct, ensure_ascii=False), commit_messages
                 )
                 new_score = CodeReviewer.parse_review_score(new_review_result)
@@ -863,7 +864,7 @@ class ReviewService:
                 
                 # 执行AI审查
                 diff_struct = json.loads(file_details)
-                new_review_result = CodeReviewer().review_and_strip_code(
+                new_review_result = CodeReviewer(project_name=project_name).review_and_strip_code(
                     json.dumps(diff_struct, ensure_ascii=False), commit_messages
                 )
                 new_score = CodeReviewer.parse_review_score(new_review_result)
@@ -953,7 +954,7 @@ class ReviewService:
                     )
                 else:
                     # github 类型 / 非数字 revision：维持原逻辑
-                    new_review_result = CodeReviewer().review_and_strip_code(
+                    new_review_result = CodeReviewer(project_name=project_name).review_and_strip_code(
                         json.dumps(diff_struct, ensure_ascii=False), commit_message
                     )
                     new_score = CodeReviewer.parse_review_score(new_review_result)

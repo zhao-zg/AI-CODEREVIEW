@@ -1,0 +1,46 @@
+# 项目审查规则配置（按项目配置「概念包装 / 术语用词」与「中文合规」规则）
+#
+# 规则来源（按优先级从低到高合并）：
+#   1. 本文件的 `defaults`（所有项目共享的默认规则）
+#   2. 本文件的 `projects.<项目名>`（项目覆盖）
+#   3. conf/project_rules/<项目名>.yml|.yaml|.json（独立项目规则文件）
+#   4. conf/project_rules/<项目名>.xlsx|.xls|.csv 或 term_glossary 指定的术语表
+#
+# 项目名需要与 webhook 的 project_name（GitLab/GitHub 仓库名）或 SVN 仓库 name 一致。
+#
+# 配置示例：
+#   defaults:
+#     chinese_compliance:
+#       enabled: true
+#       checks: [typo, traditional, dirty_char]   # 错别字 / 繁体字 / 脏字符
+#     extra_prompt: |
+#       文案与注释需要使用规范的简体中文，专有名词保持统一叫法。
+#
+#   projects:
+#     游戏项目A:
+#       enabled: true
+#       chinese_compliance:
+#         enabled: true
+#         checks: [typo, traditional, dirty_char]
+#       term_rules:                 # 每行 `错误叫法 => 正确叫法 | 备注`，正确叫法可用 / 分隔多个
+#         - "计策点 => 文化值 | 旧称"
+#         - "文明树/文明特征 => 文明天赋"
+#       term_glossary: conf/project_rules/游戏项目A.xlsx   # 可选：Excel 术语表路径
+#       extra_prompt: |
+#         额外审查提示（拼进 system prompt）。
+
+defaults: {}
+
+# 示例：取消注释后即可为项目「example_project」启用规则
+# projects:
+#   example_project:
+#     enabled: true
+#     chinese_compliance:
+#       enabled: true
+#       checks: [typo, traditional, dirty_char]
+#     term_rules:
+#       - "错误叫法 => 正确叫法 | 说明"
+#     extra_prompt: |
+#       文案与注释使用规范简体中文，专有名词保持统一叫法。
+
+projects: {}

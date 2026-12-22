@@ -117,9 +117,39 @@ def is_api_error_message(text: str) -> bool:
 class BaseReviewer(abc.ABC):
     """代码审查基类"""
 
-    def __init__(self, prompt_key: str):
+    def __init__(self, prompt_key: str, project_name: str = None):
         self.client = Factory().getClient()
+        self.project_name = project_name or ""
         self.prompts = self._load_prompts(prompt_key, get_env_with_default("REVIEW_STYLE"))
+
+    def _build_project_rules_context(self, changes_text: str = "", commits_text: str = "") -> Dict[str, Any]:
+        """加载当前项目的审查规则并扫描变更文本；未配置规则时返回 None。"""
+        if not self.project_name:
+            return None
+        try:
+            from biz.rules import build_project_rules_context
+            context = build_project_rules_context(
+                self.project_name,
+                changes_text=changes_text or "",
+                commits_text=commits_text or "",
+            )
+        except Exception as e:
+            logger.warning(f"加载项目「{self.project_name}」审查规则失败: {e}")
+            return None
+        return context if context and context.get("enabled") else None
+
+    @staticmethod
+    def _inject_project_rules(messages: List[Dict[str, Any]],
+                              rules_context: Dict[str, Any] = None) -> List[Dict[str, Any]]:
+        """把项目规则说明（含自动扫描结果）拼进 system prompt。"""
+        if not rules_context:
+            return messages
+        snippet = rules_context.get("system_snippet") or ""
+        if not snippet or not messages:
+            return messages
+        system_message = dict(messages[0])
+        system_message["content"] = (system_message.get("content") or "") + "\n\n" + snippet
+        return [system_message] + list(messages[1:])
 
     def _load_prompts(self, prompt_key: str, style="professional") -> Dict[str, Any]:
         """加载提示词配置"""
@@ -183,8 +213,8 @@ class BaseReviewer(abc.ABC):
 class CodeReviewer(BaseReviewer):
     """代码 Diff 级别的审查"""
 
-    def __init__(self):
-        super().__init__("code_review_prompt")
+    def __init__(self, project_name: str = None):
+        super().__init__("code_review_prompt", project_name=project_name)
 
     def review_and_strip_code(self, changes_text: str, commits_text: str = "") -> str:
         """
@@ -225,6 +255,7 @@ class CodeReviewer(BaseReviewer):
 
     def review_code(self, diffs_text: str, commits_text: str = "") -> str:
         """Review 代码并返回结果"""
+        rules_context = self._build_project_rules_context(diffs_text, commits_text)
         messages = [
             self.prompts["system_message"],
             {
@@ -234,6 +265,7 @@ class CodeReviewer(BaseReviewer):
                 ),
             },
         ]
+        messages = self._inject_project_rules(messages, rules_context)
         return self.call_llm(messages)
 
     @staticmethod
@@ -280,8 +312,8 @@ class CodeReviewer(BaseReviewer):
 class BatchCodeReviewer(BaseReviewer):
     """支持分批审查 + LLM 合并报告的代码审查器"""
 
-    def __init__(self):
-        super().__init__("code_review_batch_prompt")
+    def __init__(self, project_name: str = None):
+        super().__init__("code_review_batch_prompt", project_name=project_name)
         self.merge_prompts = self._load_prompts("code_review_merge_prompt", get_env_with_default("REVIEW_STYLE"))
 
     def review_in_batches(self, files_json: List[Dict], commits_text: str = "") -> str:
@@ -475,6 +507,7 @@ class BatchCodeReviewer(BaseReviewer):
 
     def review_code(self, diffs_text: str, commits_text: str = "") -> str:
         """审查一批代码"""
+        rules_context = self._build_project_rules_context(diffs_text, commits_text)
         messages = [
             self.prompts["system_message"],
             {
@@ -484,6 +517,7 @@ class BatchCodeReviewer(BaseReviewer):
                 ),
             },
         ]
+        messages = self._inject_project_rules(messages, rules_context)
         return self.call_llm(messages)
 
     @staticmethod

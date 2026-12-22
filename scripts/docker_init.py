@@ -42,6 +42,7 @@ def ensure_config_files():
     config_files = {
         'dashboard_config.py': '仪表板配置文件',
         'prompt_templates.yml': '提示模板配置文件',
+        'project_rules.yml': '项目审查规则配置文件',
         'supervisord.all.conf': 'Supervisord统一配置'
     }
     
@@ -89,6 +90,21 @@ def ensure_config_files():
         print("[INFO] 这些文件可能需要手动创建或检查模板目录")
         for filename, description in missing_files:
             print(f"   - {filename}: {description}")
+
+    # 项目规则目录：从模板目录补齐缺失的默认文件/示例术语表，不覆盖已有项目规则
+    rules_template_dir = template_dir / 'project_rules'
+    rules_target_dir = conf_dir / 'project_rules'
+    if rules_template_dir.is_dir():
+        rules_target_dir.mkdir(parents=True, exist_ok=True)
+        copied_rules = 0
+        for template_file in rules_template_dir.iterdir():
+            if not template_file.is_file():
+                continue
+            target_file = rules_target_dir / template_file.name
+            if not target_file.exists():
+                shutil.copy2(template_file, target_file)
+                copied_rules += 1
+        print(f"[OK] 项目规则目录已就绪: {rules_target_dir}（补齐 {copied_rules} 个默认文件）")
 
     print("\n[OK] 配置文件初始化完成")
 
