@@ -91,6 +91,9 @@ class AgenticCodeReviewer(BatchCodeReviewer):
         # 使用专门的 agentic prompt（在核心原则/评分标准基础上增加工具使用说明），
         # 评分标准与 code_review_batch_prompt 保持一致，确保口径统一。
         self.prompts = self._load_prompts("code_review_agentic_prompt", get_env_with_default("REVIEW_STYLE"))
+        # 记录调用方是否真的提供了代码工具：规则工具是自动附加的，
+        # 不能仅因注册了规则工具就把原本的无工具审查切换成 Agentic 循环。
+        self._has_tool_context = bool(tool_context)
         self.tool_context = dict(tool_context or {})
         # 项目规则工具：未配置任何规则时不注册，不影响现有行为。
         self._rules_tool_enabled = False
@@ -136,7 +139,7 @@ class AgenticCodeReviewer(BatchCodeReviewer):
 
     def review_code(self, diffs_text: str, commits_text: str = "") -> str:
         """审查一批代码；若未提供工具上下文，自动降级为普通单轮审查。"""
-        if not self.tool_context:
+        if not self._has_tool_context:
             return super().review_code(diffs_text, commits_text)
         if getattr(self.client, "supports_tools", False):
             return self._review_with_native_tools(diffs_text, commits_text)

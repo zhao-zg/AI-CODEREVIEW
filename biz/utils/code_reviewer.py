@@ -151,6 +151,33 @@ class BaseReviewer(abc.ABC):
         system_message["content"] = (system_message.get("content") or "") + "\n\n" + snippet
         return [system_message] + list(messages[1:])
 
+    @staticmethod
+    def _append_rule_section(result: str,
+                             rules_context: Dict[str, Any] = None) -> str:
+        """把自动扫描到的规则问题作为独立章节追加到最终报告（不依赖模型是否采纳提示）。"""
+        if not result or not rules_context:
+            return result
+        if is_api_error_message(result):
+            return result
+        issues_text = (rules_context.get("issues_text") or "").strip()
+        if not issues_text:
+            return result
+        if "## 📏 项目规则检查（自动扫描）" in result:
+            return result
+        return (result.rstrip()
+                + "\n\n---\n\n## 📏 项目规则检查（自动扫描）\n\n"
+                + issues_text)
+
+    def _finalize_rule_section(self, result: str, changes_text: str = "",
+                               commits_text: str = "",
+                               rules_context: Dict[str, Any] = None) -> str:
+        """构建规则上下文（或复用已构建的）并追加确定性规则章节。"""
+        if not result or is_api_error_message(result):
+            return result
+        if rules_context is None:
+            rules_context = self._build_project_rules_context(changes_text, commits_text)
+        return self._append_rule_section(result, rules_context)
+
     def _load_prompts(self, prompt_key: str, style="professional") -> Dict[str, Any]:
         """加载提示词配置"""
         prompt_templates_file = "conf/prompt_templates.yml"
@@ -225,6 +252,7 @@ class CodeReviewer(BaseReviewer):
         """
         # 如果超长，取前 get_review_input_budget() 个token（自动按上下文窗口30%）
         review_max_tokens = get_review_input_budget()
+        original_changes_text = changes_text
         # 如果changes为空,打印日志
         if not changes_text:
             logger.info("代码为空, diffs_text = %", str(changes_text))
@@ -250,8 +278,8 @@ class CodeReviewer(BaseReviewer):
             return None  # 返回None表示应该跳过写入
             
         if review_result.startswith("```markdown") and review_result.endswith("```"):
-            return review_result[11:-3].strip()
-        return review_result
+            review_result = review_result[11:-3].strip()
+        return self._finalize_rule_section(review_result, original_changes_text, commits_text)
 
     def review_code(self, diffs_text: str, commits_text: str = "") -> str:
         """Review 代码并返回结果"""
@@ -336,6 +364,13 @@ class BatchCodeReviewer(BaseReviewer):
         if not files_json:
             return "无需要审查的文件"
 
+        overall_rules_context = self._build_project_rules_context(
+            json.dumps(files_json, ensure_ascii=False), commits_text
+        )
+
+        def finish(result: str) -> str:
+            return self._append_rule_section(result, overall_rules_context)
+
         batches, truncated_files = self._pack_batches(files_json, review_max_tokens)
         logger.info(f'待审查文件数: {len(files_json)}, 预算 {review_max_tokens} tokens, '
                     f'打包为 {len(batches)} 批')
@@ -350,8 +385,8 @@ class BatchCodeReviewer(BaseReviewer):
                 return result
             result = self._strip_markdown(result)
             if truncated_files:
-                return result + self._build_truncation_warning(truncated_files, review_max_tokens)
-            return result
+                return finish(result + self._build_truncation_warning(truncated_files, review_max_tokens))
+            return finish(result)
 
         # 多批：逐批审查后合并
         logger.info(f'代码变更累计超预算，自动分 {len(batches)} 批逐批审查')
@@ -381,12 +416,12 @@ class BatchCodeReviewer(BaseReviewer):
         if failed_batches == len(batches):
             logger.warning('所有批审查均失败，降级为拼接模式')
             summary_parts = '\n\n'.join(batch_results)
-            return f"# 合并审查报告\n\n{summary_parts}\n\n**注意**: 各批审查均失败，以上为原始结果拼接。"
+            return finish(f"# 合并审查报告\n\n{summary_parts}\n\n**注意**: 各批审查均失败，以上为原始结果拼接。")
 
         merged = self._merge_reviews(batch_results, batch_scores, commits_text, failed_batches)
         if truncated_files:
-            return merged + self._build_truncation_warning(truncated_files, review_max_tokens)
-        return merged
+            return finish(merged + self._build_truncation_warning(truncated_files, review_max_tokens))
+        return finish(merged)
 
     @staticmethod
     def _build_truncation_warning(truncated_files: List[str], budget: int) -> str:
@@ -526,4 +561,3 @@ class BatchCodeReviewer(BaseReviewer):
         if text.startswith("```markdown") and text.endswith("```"):
             return text[11:-3].strip()
         return text
-

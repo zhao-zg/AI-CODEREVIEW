@@ -210,6 +210,100 @@ class TestProjectRules(TestCase):
         self.assertEqual(len(rules2.terms), 1)
         self.assertEqual(rules2.terms[0].wrong_names, ["文明树"])
 
+    def test_ignore_wrong_names_skips_ambiguous_terms(self):
+        if not HAS_YAML:
+            self.skipTest("PyYAML 不可用")
+        self._write(
+            self.rules_dir / "demo.yml",
+            "enabled: true\n"
+            "term_rules:\n  - '单位 => 士兵'\n  - '计策点 => 文化值'\n"
+            "ignore_wrong_names: ['单位']\n",
+        )
+        rules = load_project_rules("demo", rules_dir=self.rules_dir, conf_dir=self.conf_dir)
+        self.assertEqual(rules.ignore_wrong_names, ["单位"])
+        issues = check_term_rules(
+            "单位时间与计策点", rules.terms, ignore_names=rules.ignore_wrong_names
+        )
+        self.assertEqual([i["wrong"] for i in issues], ["计策点"])
+        ctx = build_project_rules_context(
+            "demo", changes_text="单位时间与计策点", rules_dir=self.rules_dir, conf_dir=self.conf_dir
+        )
+        self.assertNotIn("← 错误/旧叫法：单位", ctx["system_snippet"])
+        self.assertIn("计策点", ctx["system_snippet"])
+
+    def test_concepts_without_wrong_names_are_retained(self):
+        try:
+            import openpyxl
+        except ImportError:
+            self.skipTest("openpyxl 不可用")
+        if not HAS_YAML:
+            self.skipTest("PyYAML 不可用")
+        self._write(self.rules_dir / "demo.yml", "enabled: true\n")
+        path = self.rules_dir / "demo.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.append(["概念", "含义"])
+        ws.append(["形象/领袖形象", "玩家头像"])
+        wb.save(path)
+        rules = load_project_rules("demo", rules_dir=self.rules_dir, conf_dir=self.conf_dir)
+        self.assertEqual(len(rules.terms), 1)
+        self.assertEqual(rules.terms[0].correct_names, ["形象", "领袖形象"])
+        ctx = build_project_rules_context(
+            "demo", changes_text="", rules_dir=self.rules_dir, conf_dir=self.conf_dir
+        )
+        self.assertIn("形象", ctx["system_snippet"])
+        self.assertIn("玩家头像", ctx["system_snippet"])
+        tool_output = execute_rules_tool(
+            "demo", {"query": "形象"}, rules_dir=self.rules_dir, conf_dir=self.conf_dir
+        )
+        self.assertIn("形象", tool_output)
+
+    def test_structured_changes_scan_only_added_lines_with_real_locations(self):
+        if not HAS_YAML:
+            self.skipTest("PyYAML 不可用")
+        import json
+        self._write(
+            self.rules_dir / "demo.yml",
+            "enabled: true\n"
+            "chinese_compliance:\n  enabled: true\n  checks: [typo]\n"
+            "term_rules:\n  - '计策点 => 文化值'\n",
+        )
+        changes = [{
+            "new_path": "game/ui.py",
+            "diff": (
+                "@@ -10,2 +10,3 @@\n"
+                " context 计策点\n"
+                "+这里使用计策点且按装完成\n"
+                " 其他\n"
+            ),
+        }]
+        ctx = build_project_rules_context(
+            "demo",
+            changes_text=json.dumps(changes, ensure_ascii=False),
+            rules_dir=self.rules_dir,
+            conf_dir=self.conf_dir,
+        )
+        self.assertEqual(len(ctx["term_issues"]), 1)
+        self.assertEqual(ctx["term_issues"][0]["file"], "game/ui.py")
+        self.assertEqual(ctx["term_issues"][0]["line"], 11)
+        self.assertTrue(ctx["compliance_issues"])
+        self.assertEqual(ctx["compliance_issues"][0]["file"], "game/ui.py")
+        self.assertEqual(ctx["compliance_issues"][0]["line"], 11)
+        self.assertIn("game/ui.py:11", ctx["issues_text"])
+
+    def test_rules_cache_reloads_on_file_change(self):
+        if not HAS_YAML:
+            self.skipTest("PyYAML 不可用")
+        project_file = self.rules_dir / "demo.yml"
+        self._write(project_file, "enabled: true\nterm_rules:\n  - '计策点 => 文化值'\n")
+        rules = load_project_rules("demo", rules_dir=self.rules_dir, conf_dir=self.conf_dir)
+        self.assertEqual(rules.terms[0].wrong_names, ["计策点"])
+        self._write(project_file, "enabled: true\nterm_rules:\n  - '策略点 => 文化值'\n")
+        stat = project_file.stat()
+        os.utime(project_file, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000))
+        rules2 = load_project_rules("demo", rules_dir=self.rules_dir, conf_dir=self.conf_dir)
+        self.assertEqual(rules2.terms[0].wrong_names, ["策略点"])
+
 
 class TestReviewerRulesInjection(TestCase):
     def test_inject_project_rules_into_system_message(self):
@@ -225,6 +319,22 @@ class TestReviewerRulesInjection(TestCase):
         # 原 messages 不被修改
         self.assertNotIn("项目规则", messages[0]["content"])
         self.assertIs(BaseReviewer._inject_project_rules(messages, None), messages)
+
+    def test_append_rule_section(self):
+        from biz.utils.code_reviewer import BaseReviewer
+        report = "AI 审查报告：这是一段足够长的正常审查结论，用于验证规则章节追加逻辑。" * 2
+        out = BaseReviewer._append_rule_section(
+            report, {"issues_text": "【术语用词问题（自动扫描）】\n- a.py:1"}
+        )
+        self.assertIn("## 📏 项目规则检查（自动扫描）", out)
+        self.assertIn("a.py:1", out)
+        self.assertEqual(BaseReviewer._append_rule_section("", {"issues_text": "x"}), "")
+        self.assertEqual(BaseReviewer._append_rule_section(report, {"issues_text": ""}), report)
+        self.assertEqual(BaseReviewer._append_rule_section(report, None), report)
+        self.assertEqual(
+            BaseReviewer._append_rule_section(out, {"issues_text": "x"}),
+            out,
+        )
 
 
 if __name__ == "__main__":

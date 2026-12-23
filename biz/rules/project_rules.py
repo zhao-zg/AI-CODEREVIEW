@@ -9,9 +9,12 @@
 
 只依赖标准库；仅当环境装有 PyYAML 时支持 YAML 规则文件。
 """
+import ast
 import json
+import logging
 import os
 import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -28,6 +31,8 @@ try:  # 可选依赖
     import yaml as _yaml  # type: ignore
 except Exception:  # pragma: no cover - 环境可能没有安装 PyYAML
     _yaml = None
+
+logger = logging.getLogger(__name__)
 
 RULE_CONFIG_FILENAME = "project_rules.yml"
 RULE_CONFIG_ALT_FILENAMES = ("project_rules.yaml", "project_rules.json")
@@ -49,6 +54,7 @@ class ProjectRules:
     chinese_compliance: Dict[str, Any] = field(default_factory=lambda: normalize_compliance_config(False))
     terms: List[TermRule] = field(default_factory=list)
     extra_prompt: str = ""
+    ignore_wrong_names: List[str] = field(default_factory=list)
     config: Dict[str, Any] = field(default_factory=dict)
     sources: List[str] = field(default_factory=list)
 
@@ -73,6 +79,7 @@ class ProjectRules:
             "chinese_compliance": bool(self.chinese_compliance.get("enabled")),
             "chinese_checks": list(self.chinese_compliance.get("checks") or []),
             "extra_prompt": bool(self.extra_prompt),
+            "ignore_wrong_names": list(self.ignore_wrong_names),
             "sources": list(self.sources),
         }
 
@@ -80,6 +87,7 @@ class ProjectRules:
         data = self.summary()
         data["terms"] = [t.to_dict() for t in self.terms]
         data["extra_prompt_text"] = self.extra_prompt
+        data["ignore_wrong_names"] = list(self.ignore_wrong_names)
         return data
 
 
@@ -165,6 +173,142 @@ def _as_bool(value: Any, default: bool = False) -> bool:
     if isinstance(value, str):
         return value.strip().lower() in ("1", "true", "yes", "on", "enabled", "enable")
     return default
+
+
+def _normalize_name_list(value: Any) -> List[str]:
+    """把字符串 / 列表形式的术语名归一化为去重列表。"""
+    names: List[str] = []
+    if value is None:
+        return names
+    if isinstance(value, str):
+        raw_items: List[Any] = re.split(r"[\n,，;；、]+", value)
+    elif isinstance(value, (list, tuple, set)):
+        raw_items = []
+        for item in value:
+            if isinstance(item, str):
+                raw_items.extend(re.split(r"[\n,，;；、]+", item))
+            else:
+                raw_items.append(item)
+    else:
+        raw_items = [value]
+    for item in raw_items:
+        text = str(item or "").strip()
+        if text and text not in names:
+            names.append(text)
+    return names
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+
+
+def _parse_diff_added_lines(diff_text: str, file_path: str = "") -> List[Tuple[str, int, str]]:
+    """解析 unified diff，返回新增行 [(file_path, 新文件行号, 行文本)]。"""
+    added: List[Tuple[str, int, str]] = []
+    if not isinstance(diff_text, str) or not diff_text:
+        return added
+    new_line: Optional[int] = None
+    for raw in diff_text.splitlines():
+        header = _HUNK_HEADER_RE.match(raw)
+        if header:
+            try:
+                new_line = int(header.group(1))
+            except (TypeError, ValueError):
+                new_line = None
+            continue
+        if new_line is None:
+            continue
+        if not raw or raw[0] not in ("+", "-", " ", "\\"):
+            # 非 diff hunk 内容（如新的文件头）结束当前 hunk
+            new_line = None
+            continue
+        if raw.startswith("\\"):
+            continue
+        if raw.startswith("+"):
+            added.append((file_path, new_line, raw[1:]))
+            new_line += 1
+        elif raw.startswith("-"):
+            continue
+        else:
+            new_line += 1
+    return added
+
+
+def _iter_changed_file_entries(data: Any) -> List[Dict[str, Any]]:
+    """从结构化 changes 数据中提取带 diff 的文件条目。"""
+    items: Any = []
+    if isinstance(data, list):
+        items = data
+    elif isinstance(data, dict):
+        for key in ("changes", "files", "diffs"):
+            if isinstance(data.get(key), list):
+                items = data[key]
+                break
+        else:
+            if isinstance(data.get("diff"), str) or isinstance(data.get("patch"), str):
+                items = [data]
+    entries: List[Dict[str, Any]] = []
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict) and (
+                isinstance(item.get("diff"), str) or isinstance(item.get("patch"), str)
+            ):
+                entries.append(item)
+    return entries
+
+
+def _parse_changes_added_lines(changes_text: str) -> Optional[List[Tuple[str, int, str]]]:
+    """尝试把 str(changes) / json.dumps(changes) 解析成真实的新增行。
+
+    返回 None 表示传入的不是结构化 changes（调用方应回退为按纯文本逐行扫描）。
+    """
+    if not isinstance(changes_text, str):
+        return None
+    stripped = changes_text.strip()
+    if not stripped or stripped[0] not in "[{":
+        return None
+    data: Any = None
+    for loader in (json.loads, ast.literal_eval):
+        try:
+            candidate = loader(stripped)
+        except Exception:
+            continue
+        if isinstance(candidate, (list, dict)):
+            data = candidate
+            break
+    if data is None:
+        return None
+    entries = _iter_changed_file_entries(data)
+    if not entries:
+        return None
+    added: List[Tuple[str, int, str]] = []
+    for entry in entries:
+        file_path = str(
+            entry.get("new_path")
+            or entry.get("file_path")
+            or entry.get("path")
+            or entry.get("filename")
+            or entry.get("new_file")
+            or entry.get("old_path")
+            or ""
+        )
+        diff = entry.get("diff") if isinstance(entry.get("diff"), str) else entry.get("patch")
+        added.extend(_parse_diff_added_lines(diff, file_path))
+    return added
+
+
+def _remap_issue_lines(issues: Sequence[Dict[str, Any]],
+                       line_map: Sequence[Tuple[str, int]]) -> None:
+    """把按扫描文本编号的行号映射回真实文件/行号（原地修改 issues）。"""
+    for issue in issues:
+        try:
+            idx = int(issue.get("line", 0)) - 1
+        except (TypeError, ValueError):
+            continue
+        if 0 <= idx < len(line_map):
+            file_path, real_line = line_map[idx]
+            issue["line"] = real_line
+            if file_path:
+                issue["file"] = file_path
 
 
 def _flatten_terms(value: Any, source: str = "") -> List[TermRule]:
@@ -364,7 +508,11 @@ def _discover_glossary_files(rules_dir: Path, project_name: str) -> List[Path]:
             if candidate.is_file() and candidate not in found:
                 found.append(candidate)
     # 兼容常见命名：<project>_terms.xlsx / 术语表_<project>.xlsx
-    for child in rules_dir.iterdir():
+    try:
+        children = list(rules_dir.iterdir())
+    except OSError:
+        children = []
+    for child in children:
         if not child.is_file() or child.suffix.lower() not in _TERM_GLOSSARY_EXTS:
             continue
         stem = child.stem.lower()
@@ -380,7 +528,8 @@ def _merge_config(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, A
     """浅合并项目配置：默认配置被项目配置覆盖；term_rules 列表取覆盖值（不追加）。"""
     merged = dict(base or {})
     for key, value in (override or {}).items():
-        if key in ("term_rules", "term_glossary", "term_glossaries") and value:
+        if key in ("term_rules", "term_glossary", "term_glossaries"):
+            # 显式给出的空值（[] / "" / None）表示清除继承的默认规则
             merged[key] = value
         elif key == "chinese_compliance" and isinstance(value, dict) and isinstance(merged.get(key), dict):
             sub = dict(merged[key])
@@ -391,10 +540,27 @@ def _merge_config(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, A
     return merged
 
 
+_RULES_CACHE: Dict[Tuple[str, str, str], Tuple[tuple, "ProjectRules"]] = {}
+_RULES_CACHE_LOCK = threading.Lock()
+_RULES_CACHE_MAX = 64
+
+
+def _file_signature(path: Path) -> Tuple[str, Optional[int], Optional[int]]:
+    try:
+        stat = path.stat()
+        return (str(path), stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        return (str(path), None, None)
+
+
 def load_project_rules(project_name: str, rules_dir: Optional[Path] = None,
                        global_config: Optional[Dict[str, Any]] = None,
                        conf_dir: Optional[Path] = None) -> ProjectRules:
-    """加载并合并某项目的规则；找不到任何规则时返回 empty（enabled=False）对象。"""
+    """加载并合并某项目的规则；找不到任何规则时返回 empty（enabled=False）对象。
+
+    解析结果按文件 mtime/size 做缓存（每批审查、每个 Excel 文件都会重复加载，
+    避免反复解析同一份 xlsx 术语表）。显式传入 global_config 时绕过缓存。
+    """
     name = str(project_name or "").strip()
     rules_path = Path(rules_dir) if rules_dir else default_rules_dir()
     conf_path = Path(conf_dir) if conf_dir else _conf_dir()
@@ -402,6 +568,7 @@ def load_project_rules(project_name: str, rules_dir: Optional[Path] = None,
 
     # 全局配置
     global_cfg: Dict[str, Any] = {}
+    global_source_path: Optional[Path] = None
     if global_config is not None:
         global_cfg = dict(global_config)
     else:
@@ -410,6 +577,7 @@ def load_project_rules(project_name: str, rules_dir: Optional[Path] = None,
             if candidate.is_file():
                 global_cfg = _read_structured_file(candidate)
                 sources.append(str(candidate))
+                global_source_path = candidate
                 break
     if global_cfg and global_cfg.get("rules_dir"):
         configured_dir = _resolve_path(global_cfg.get("rules_dir"), [conf_path, _repo_root()])
@@ -432,7 +600,8 @@ def load_project_rules(project_name: str, rules_dir: Optional[Path] = None,
                 break
 
     # 项目独立规则文件
-    for file_path in _discover_project_files(rules_path, name):
+    project_file_paths = _discover_project_files(rules_path, name)
+    for file_path in project_file_paths:
         file_cfg = _read_structured_file(file_path)
         if file_cfg:
             merged_cfg = _merge_config(merged_cfg, file_cfg)
@@ -441,18 +610,11 @@ def load_project_rules(project_name: str, rules_dir: Optional[Path] = None,
     enabled = _as_bool(merged_cfg.get("enabled"), True)
     chinese_cfg = normalize_compliance_config(merged_cfg.get("chinese_compliance", False))
     extra_prompt = str(merged_cfg.get("extra_prompt", "") or "").strip()
-
-    terms: List[TermRule] = []
-    seen_keys: set = set()
-
-    def add_terms(new_terms: Iterable[TermRule]) -> None:
-        for rule in new_terms:
-            key = (rule.concept, tuple(rule.correct_names), tuple(rule.wrong_names))
-            if rule.wrong_names and key not in seen_keys:
-                seen_keys.add(key)
-                terms.append(rule)
-
-    add_terms(_flatten_terms(merged_cfg.get("term_rules"), source=name))
+    ignore_wrong_names = _normalize_name_list(
+        merged_cfg.get("ignore_wrong_names")
+        or merged_cfg.get("term_ignore")
+        or merged_cfg.get("ignore_terms")
+    )
 
     # 术语表：显式配置 + 自动发现
     glossary_paths: List[Path] = []
@@ -467,19 +629,58 @@ def load_project_rules(project_name: str, rules_dir: Optional[Path] = None,
     for discovered in _discover_glossary_files(rules_path, name):
         if discovered not in glossary_paths:
             glossary_paths.append(discovered)
+
+    cache_key = (name, str(rules_path), str(conf_path))
+    signature_files: List[Path] = []
+    if global_source_path is not None:
+        signature_files.append(global_source_path)
+    signature_files.extend(project_file_paths)
+    signature_files.extend(glossary_paths)
+    signature = tuple(_file_signature(p) for p in signature_files)
+    if global_config is None:
+        with _RULES_CACHE_LOCK:
+            cached = _RULES_CACHE.get(cache_key)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+
+    terms: List[TermRule] = []
+    seen_keys: set = set()
+
+    def add_terms(new_terms: Iterable[TermRule]) -> None:
+        for rule in new_terms:
+            key = (rule.concept, tuple(rule.correct_names), tuple(rule.wrong_names))
+            if key not in seen_keys:
+                seen_keys.add(key)
+                terms.append(rule)
+
+    add_terms(_flatten_terms(merged_cfg.get("term_rules"), source=name))
+
     for glossary in glossary_paths:
-        add_terms(_load_glossary_file(glossary))
+        try:
+            glossary_terms = _load_glossary_file(glossary)
+        except Exception as e:
+            logger.warning(f"加载术语表失败，已跳过 {glossary}: {e}")
+            continue
+        add_terms(glossary_terms)
         sources.append(str(glossary))
 
-    return ProjectRules(
+    rules = ProjectRules(
         project_name=name,
         enabled=enabled,
         chinese_compliance=chinese_cfg,
         terms=terms,
         extra_prompt=extra_prompt,
+        ignore_wrong_names=ignore_wrong_names,
         config=merged_cfg,
         sources=sources,
     )
+    if global_config is None:
+        with _RULES_CACHE_LOCK:
+            _RULES_CACHE[cache_key] = (signature, rules)
+            if len(_RULES_CACHE) > _RULES_CACHE_MAX:
+                for stale_key in list(_RULES_CACHE.keys())[: len(_RULES_CACHE) - _RULES_CACHE_MAX]:
+                    _RULES_CACHE.pop(stale_key, None)
+    return rules
 
 
 def find_project_rules(project_name: str, rules_dir: Optional[Path] = None,
@@ -556,12 +757,27 @@ def build_project_rules_context(
     term_issues: List[Dict[str, Any]] = []
     compliance_issues: List[Dict[str, Any]] = []
     if active and include_issues:
+        # 能解析出结构化 changes 时，只扫描真实的新增行并映射回文件/行号；
+        # 否则回退为对传入文本逐行扫描。
+        added_lines = _parse_changes_added_lines(changes_text or "")
+        if added_lines is not None:
+            scan_text = "\n".join(item[2] for item in added_lines)
+            line_map: Optional[List[Tuple[str, int]]] = [(item[0], item[1]) for item in added_lines]
+        else:
+            scan_text = changes_text or ""
+            line_map = None
         if rules.has_terms:
-            term_issues = check_term_rules(changes_text or "", rules.terms)
+            term_issues = check_term_rules(
+                scan_text, rules.terms, ignore_names=rules.ignore_wrong_names
+            )
+            if line_map is not None:
+                _remap_issue_lines(term_issues, line_map)
         if rules.has_chinese_compliance:
             compliance_issues = check_chinese_compliance(
-                changes_text or "", rules.chinese_compliance
+                scan_text, rules.chinese_compliance
             )
+            if line_map is not None:
+                _remap_issue_lines(compliance_issues, line_map)
         # 提交说明也做中文合规检查（错别字/脏字符），术语检查只针对代码文案
         if rules.has_chinese_compliance and commits_text:
             commit_issues = check_chinese_compliance(commits_text, rules.chinese_compliance)
@@ -590,6 +806,11 @@ def render_rules_system_snippet(rules: ProjectRules,
     """生成可直接拼进 system prompt 的项目规则说明。"""
     if not rules.enabled or rules.is_empty:
         return ""
+    ignored = {name for name in rules.ignore_wrong_names}
+
+    def wrong_names(rule: TermRule) -> List[str]:
+        return [name for name in rule.wrong_names if name not in ignored]
+
     lines: List[str] = []
     lines.append("## 本项目审查规则（由项目规则配置提供，必须遵守）")
     if rules.extra_prompt:
@@ -597,12 +818,20 @@ def render_rules_system_snippet(rules: ProjectRules,
     if rules.terms:
         lines.append("")
         lines.append("### 术语用词规则")
-        lines.append("以下概念统一使用给定叫法；如果代码/文案/注释中出现列出的错误叫法或旧叫法，必须指出并给出正确叫法：")
-        for rule in rules.terms:
-            if not rule.wrong_names:
-                continue
-            meaning = f"（{rule.meaning}）" if rule.meaning else ""
-            lines.append(f"- 正确：{rule.correct_display} ← 错误/旧叫法：{rule.wrong_display}{meaning}")
+        wrong_rules = [rule for rule in rules.terms if wrong_names(rule)]
+        reference_rules = [rule for rule in rules.terms if not wrong_names(rule)]
+        if wrong_rules:
+            lines.append("以下概念统一使用给定叫法；如果代码/文案/注释中出现列出的错误叫法或旧叫法，必须指出并给出正确叫法：")
+            for rule in wrong_rules:
+                meaning = f"（{rule.meaning}）" if rule.meaning else ""
+                lines.append(
+                    f"- 正确：{rule.correct_display} ← 错误/旧叫法：{'、'.join(wrong_names(rule))}{meaning}"
+                )
+        if reference_rules:
+            lines.append("### 规范概念名称（统一使用以下叫法，勿使用其他称呼）")
+            for rule in reference_rules:
+                meaning = f"（{rule.meaning}）" if rule.meaning else ""
+                lines.append(f"- {rule.correct_display}{meaning}")
     if rules.has_chinese_compliance:
         checks = rules.chinese_compliance.get("checks") or []
         lines.append("")
@@ -617,17 +846,29 @@ def render_rules_system_snippet(rules: ProjectRules,
     if term_issues:
         lines.append("")
         lines.append("### 已自动扫描到的术语问题（请复核并在审查结论中体现）")
+        lines.append("自动扫描基于字面匹配，可能把普通词语误判为错误叫法；请结合上下文复核后再下结论。")
         for issue in term_issues[:50]:
             lines.append(
-                f"- 第{issue.get('line')}行：「{issue.get('wrong')}」→ 应为「{issue.get('correct')}」"
+                f"- {_format_issue_location(issue)}：「{issue.get('wrong')}」→ 应为「{issue.get('correct')}」"
                 f"（上下文：{issue.get('context', '')[:120]}）"
             )
     if compliance_issues:
         lines.append("")
         lines.append("### 已自动扫描到的中文合规问题（请复核并在审查结论中体现）")
+        lines.append("自动扫描基于字面匹配，请结合上下文复核后再下结论。")
         for issue in compliance_issues[:50]:
-            lines.append(f"- 第{issue.get('line')}行：{issue.get('message', '')}")
+            lines.append(f"- {_format_issue_location(issue)}：{issue.get('message', '')}")
     return "\n".join(lines).strip()
+
+
+def _format_issue_location(issue: Dict[str, Any]) -> str:
+    file_path = str(issue.get("file") or "").strip()
+    line = issue.get("line")
+    if issue.get("source") == "commit":
+        return f"提交说明第{line}行"
+    if file_path:
+        return f"{file_path}:{line}"
+    return f"第{line}行"
 
 
 def render_issues_text(term_issues: Sequence[Dict[str, Any]],
@@ -640,12 +881,12 @@ def render_issues_text(term_issues: Sequence[Dict[str, Any]],
         lines.append("【术语用词问题（自动扫描）】")
         for issue in term_issues[:50]:
             lines.append(
-                f"- 第{issue.get('line')}行：「{issue.get('wrong')}」应统一为「{issue.get('correct')}」（{issue.get('concept')}）"
+                f"- {_format_issue_location(issue)}：「{issue.get('wrong')}」应统一为「{issue.get('correct')}」（{issue.get('concept')}）"
             )
     if compliance_issues:
         lines.append("【中文合规问题（自动扫描）】")
         for issue in compliance_issues[:50]:
-            lines.append(f"- 第{issue.get('line')}行：{issue.get('message', '')}")
+            lines.append(f"- {_format_issue_location(issue)}：{issue.get('message', '')}")
     return "\n".join(lines)
 
 

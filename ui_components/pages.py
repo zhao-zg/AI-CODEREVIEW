@@ -979,14 +979,16 @@ def _load_project_rules_config():
     """读取 conf/project_rules.yml；不存在/解析失败时回退 conf_templates/ 默认配置"""
     import yaml
     for path in (PROJECT_RULES_FILE, PROJECT_RULES_DIST_FILE):
-        try:
-            if os.path.exists(path):
-                with open(path, "r", encoding="utf-8") as f:
-                    data = yaml.safe_load(f) or {}
-                if isinstance(data, dict):
-                    return data
-        except Exception:
+        if not os.path.exists(path):
             continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = yaml.safe_load(f) or {}
+        except Exception as e:
+            raise ValueError(f"解析 {path} 失败: {e}") from e
+        if not isinstance(data, dict):
+            raise ValueError(f"{path} 顶层必须是字典")
+        return data
     return {}
 
 
@@ -1016,9 +1018,13 @@ def _read_rule_file(path):
     try:
         with open(path, "r", encoding="utf-8") as f:
             data = yaml.safe_load(f) if path.lower().endswith((".yml", ".yaml")) else json.load(f)
-        return data if isinstance(data, dict) else {}
-    except Exception:
+    except Exception as e:
+        raise ValueError(f"解析规则文件 {path} 失败: {e}") from e
+    if data is None:
         return {}
+    if not isinstance(data, dict):
+        raise ValueError(f"规则文件 {path} 顶层必须是字典")
+    return data
 
 
 def _write_rule_file(path, config):
@@ -1057,6 +1063,22 @@ def _list_template_glossary_files():
 def _format_term_rules_lines(term_rules):
     """把配置中的 term_rules 转为多行文本 `错误叫法 => 正确叫法 | 说明`"""
     lines = []
+    if isinstance(term_rules, str):
+        return [line.strip() for line in term_rules.splitlines() if line.strip()]
+    if isinstance(term_rules, dict):
+        if any(k in term_rules for k in ("wrong", "wrong_names", "old", "old_names", "from", "error")):
+            term_rules = [term_rules]
+        else:
+            # 形如 {错误叫法: 正确叫法} 的映射
+            for wrong, correct in term_rules.items():
+                if isinstance(wrong, (list, tuple)):
+                    wrong = "/".join(str(w).strip() for w in wrong if str(w).strip())
+                if isinstance(correct, (list, tuple)):
+                    correct = "/".join(str(c).strip() for c in correct if str(c).strip())
+                wrong, correct = str(wrong).strip(), str(correct).strip()
+                if wrong and correct:
+                    lines.append(f"{wrong} => {correct}")
+            return lines
     if not isinstance(term_rules, list):
         return lines
     for item in term_rules:
@@ -1087,7 +1109,11 @@ def _render_project_rules_tab():
         st.error(f"❌ 加载项目规则模块失败: {e}")
         return
 
-    rules_config = _load_project_rules_config()
+    try:
+        rules_config = _load_project_rules_config()
+    except Exception as e:
+        st.error(f"❌ 读取项目规则配置失败: {e}")
+        return
     projects_map = rules_config.get("projects")
     if not isinstance(projects_map, dict):
         projects_map = {}
@@ -1151,7 +1177,11 @@ def _render_project_rules_tab():
 
     project_file = _find_project_rule_file(project_name) if safe_name == project_name else None
     if project_file:
-        raw_cfg = _read_rule_file(project_file)
+        try:
+            raw_cfg = _read_rule_file(project_file)
+        except Exception as e:
+            st.error(f"❌ 读取项目规则文件失败: {e}")
+            return
         target_desc = f"独立规则文件 {project_file}"
     else:
         raw_cfg = projects_map.get(project_name) if isinstance(projects_map.get(project_name), dict) else {}
@@ -1187,24 +1217,67 @@ def _render_project_rules_tab():
 
     st.caption(f"保存目标：{target_desc}（保存前自动备份为 .backup）")
 
+    def _ui_bool(value, default=True):
+        if value is None:
+            return default
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on", "enabled", "enable")
+        return default
+
+    def _canonical_checks(raw_val):
+        if isinstance(raw_val, str):
+            raw_items = [x.strip() for x in raw_val.replace(",", " ").split() if x.strip()]
+        elif isinstance(raw_val, (list, tuple, set)):
+            raw_items = [str(x).strip() for x in raw_val if str(x).strip()]
+        elif raw_val is None:
+            raw_items = []
+        else:
+            raw_items = [str(raw_val)]
+        selected = []
+        for item in raw_items:
+            for key, label in COMPLIANCE_CHECK_OPTIONS:
+                if item in (key, label, label.split("（")[0]) and key not in selected:
+                    selected.append(key)
+                    break
+        return selected
+
+    cc_check_keys = [c[0] for c in COMPLIANCE_CHECK_OPTIONS]
     compliance_cfg = raw_cfg.get("chinese_compliance")
     if isinstance(compliance_cfg, dict):
-        cc_enabled = bool(compliance_cfg.get("enabled", True))
-        raw_checks = compliance_cfg.get("checks")
-        if isinstance(raw_checks, str):
-            raw_checks = [c.strip() for c in raw_checks.replace(",", " ").split() if c.strip()]
-        cc_checks = [c[0] for c in COMPLIANCE_CHECK_OPTIONS
-                     if not raw_checks or c[0] in raw_checks or c[1].split("（")[0] in raw_checks]
+        cc_enabled = _ui_bool(compliance_cfg.get("enabled"), True)
+        if "checks" in compliance_cfg:
+            raw_checks = compliance_cfg.get("checks")
+            cc_checks = (_canonical_checks(raw_checks)
+                         if raw_checks is not None else list(cc_check_keys))
+        elif effective is not None and effective.has_chinese_compliance:
+            cc_checks = [k for k in (effective.chinese_compliance.get("checks") or [])
+                         if k in cc_check_keys]
+        else:
+            cc_checks = list(cc_check_keys)
     elif compliance_cfg is None:
-        cc_enabled = False
-        cc_checks = [c[0] for c in COMPLIANCE_CHECK_OPTIONS]
+        if effective is not None and effective.has_chinese_compliance:
+            cc_enabled = True
+            cc_checks = [k for k in (effective.chinese_compliance.get("checks") or [])
+                         if k in cc_check_keys]
+        else:
+            cc_enabled = False
+            cc_checks = list(cc_check_keys)
     else:
-        cc_enabled = bool(compliance_cfg)
-        cc_checks = [c[0] for c in COMPLIANCE_CHECK_OPTIONS]
+        cc_enabled = _ui_bool(compliance_cfg, False)
+        cc_checks = list(cc_check_keys)
+
+    # 以合并后的生效值初始化：项目未显式配置的字段继承 defaults，保存时不会意外覆盖掉
+    enabled_default = (_ui_bool(raw_cfg.get("enabled"), True)
+                       if "enabled" in raw_cfg
+                       else (bool(effective.enabled) if effective is not None else True))
 
     col_rule1, col_rule2 = st.columns(2)
     with col_rule1:
-        enabled = st.checkbox("启用该项目规则", value=bool(raw_cfg.get("enabled", True)),
+        enabled = st.checkbox("启用该项目规则", value=enabled_default,
                               key=f"project_rules_enabled_{project_name}")
         cc_enabled = st.checkbox("启用中文合规检查（错别字 / 繁体字 / 脏字符）", value=cc_enabled,
                                  key=f"project_rules_cc_{project_name}")
@@ -1225,9 +1298,29 @@ def _render_project_rules_tab():
         key=f"project_rules_terms_{project_name}",
         placeholder="计策点 => 文化值\n文明树/文明特征 => 文明天赋 | 旧称",
     )
+    ignore_raw = raw_cfg.get("ignore_wrong_names",
+                             raw_cfg.get("term_ignore", raw_cfg.get("ignore_terms")))
+    if isinstance(ignore_raw, str):
+        ignore_names = [x.strip() for x in ignore_raw.replace(",", "\n").splitlines() if x.strip()]
+    elif isinstance(ignore_raw, (list, tuple, set)):
+        ignore_names = [str(x).strip() for x in ignore_raw if str(x).strip()]
+    elif effective is not None:
+        ignore_names = list(effective.ignore_wrong_names)
+    else:
+        ignore_names = []
+    ignore_text = st.text_area(
+        "自动扫描忽略的错误叫法（可选，每行一个：如「单位」「贸易」这类容易误报的常用词；"
+        "忽略后自动扫描与 AI 提示词都不再要求纠正这些词）",
+        value="\n".join(ignore_names),
+        height=90,
+        key=f"project_rules_ignore_{project_name}",
+    )
+    extra_prompt_value = (str(raw_cfg.get("extra_prompt", "") or "")
+                          if "extra_prompt" in raw_cfg
+                          else (effective.extra_prompt if effective is not None else ""))
     extra_prompt = st.text_area(
         "附加审查提示（可选，拼进 system prompt）",
-        value=str(raw_cfg.get("extra_prompt", "") or ""),
+        value=extra_prompt_value,
         height=100,
         key=f"project_rules_extra_{project_name}",
     )
@@ -1246,12 +1339,15 @@ def _render_project_rules_tab():
             }
             if term_lines:
                 new_cfg["term_rules"] = term_lines
+            elif "term_rules" in raw_cfg:
+                new_cfg["term_rules"] = []
             else:
                 new_cfg.pop("term_rules", None)
-            if (extra_prompt or "").strip():
-                new_cfg["extra_prompt"] = extra_prompt.strip()
-            else:
-                new_cfg.pop("extra_prompt", None)
+            ignore_lines = [line.strip() for line in (ignore_text or "").splitlines() if line.strip()]
+            new_cfg["ignore_wrong_names"] = ignore_lines
+            new_cfg.pop("term_ignore", None)
+            new_cfg.pop("ignore_terms", None)
+            new_cfg["extra_prompt"] = (extra_prompt or "").strip()
             try:
                 if project_file:
                     _write_rule_file(project_file, new_cfg)
@@ -1271,8 +1367,9 @@ def _render_project_rules_tab():
 
     st.markdown("---")
     st.markdown("**📚 术语表上传（Excel / CSV）**")
-    st.caption("A 列为正确概念（可用 / 分隔多个正确叫法），B 列为含义/备注；备注中的「旧称呼 / 错误称呼 / 已统一为」"
-               "等表述会自动识别为错误叫法。上传后保存为 `conf/project_rules/<项目>.xlsx/.csv`，审查时自动加载。")
+    st.caption("Excel：A 列为正确概念（可用 / 分隔多个正确叫法），B 列为含义/备注，备注中的「旧称呼 / 错误称呼 / 已统一为」"
+               "等表述会自动识别为错误叫法；CSV：支持单列 `错误叫法 => 正确叫法 | 备注`，或两列 A=错误叫法、B=正确叫法。"
+               "上传后保存为 `conf/project_rules/<项目>.xlsx/.csv`，审查时自动加载。")
     uploaded = st.file_uploader(
         "上传术语表文件（.xlsx / .xls / .csv）",
         type=["xlsx", "xls", "csv"],

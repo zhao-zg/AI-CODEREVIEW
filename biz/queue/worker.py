@@ -355,7 +355,7 @@ def handle_github_push_event(webhook_data: dict, github_token: str, github_url: 
         additions = 0
         deletions = 0
         review_successful = False
-        project_name = webhook_data.get('repository', {}).get('name', 'unknown')
+        project_name = webhook_data['repository']['name']
         
         if push_review_enabled:
             # 获取PUSH的changes
@@ -479,7 +479,7 @@ def handle_github_pull_request_event(webhook_data: dict, github_token: str, gith
 
         # review 代码
         commits_text = ';'.join(commit['title'] for commit in commits)
-        github_project_name = webhook_data.get('repository', {}).get('name', 'unknown')
+        github_project_name = webhook_data['repository']['name']
         
         try:
             review_result = CodeReviewer(project_name=github_project_name).review_and_strip_code(str(changes), commits_text)

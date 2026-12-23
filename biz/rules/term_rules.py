@@ -228,18 +228,21 @@ def parse_simple_term_rules(text_or_lines: Any, source: str = "") -> List[TermRu
 
 
 def check_term_rules(text: str, rules: Sequence[TermRule],
-                     max_issues: int = 100) -> List[Dict[str, Any]]:
+                     max_issues: int = 100,
+                     ignore_names: Optional[Iterable[str]] = None) -> List[Dict[str, Any]]:
     """在文本中查找错误叫法/旧叫法，返回可读的问题列表。
 
     匹配采用字面匹配，优先匹配较长的错误叫法，同一位置只报一次。
+    ignore_names 中的错误叫法会被跳过（用于“单位”“贸易”等歧义常用词的误报控制）。
     """
     if not text or not rules:
         return []
+    ignored = {str(name).strip() for name in (ignore_names or ()) if str(name).strip()}
     # 先把所有错误叫法按长度降序排序，避免“策略点”被更短的“策略”抢先匹配之类的问题
     candidates: List[Tuple[str, TermRule]] = []
     for rule in rules:
         for wrong in rule.wrong_names:
-            if wrong:
+            if wrong and wrong not in ignored:
                 candidates.append((wrong, rule))
     candidates.sort(key=lambda item: len(item[0]), reverse=True)
 
@@ -260,8 +263,8 @@ def check_term_rules(text: str, rules: Sequence[TermRule],
                 start = idx + len(wrong)
                 if any(not (end <= s or idx >= e) for s, e in occupied):
                     continue
-                # 错误叫法本身就是正确叫法的一部分（如“单位”在“单位时间”这种普通词里）时，
-                # 保守起见仍按规则表报告——规则表本身就是要统一这些叫法。
+                # 字面匹配无法判断语境（如“单位”在“单位时间”里并非“士兵/部队”），
+                # 误报控制请使用项目配置中的 ignore_wrong_names。
                 occupied.append((idx, end))
                 key = (line_no, wrong, rule.concept)
                 if key in reported:

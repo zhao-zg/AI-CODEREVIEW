@@ -138,6 +138,8 @@ class ExcelReviewer(BaseReviewer):
                     f"**⚠️ AI 语义审查失败**（{result[:200]}），仅保留规则预检结果：\n\n"
                     f"{format_rule_issues(rule_issues)}\n\n"
                     f"**文件评估: 0分**")
+        rules_context = self._build_project_rules_context(user_content, commits_text)
+        result = self._append_rule_section(result, rules_context)
         return f"### 📄 {file_path}\n\n{result}"
 
     def _build_user_content(self, file_path: str, wb_new: WorkbookData, rule_issues: List,
@@ -174,6 +176,7 @@ class ExcelAgenticReviewer(ExcelReviewer):
     def __init__(self, tool_context: Optional[Dict[str, Callable]] = None,
                  project_name: Optional[str] = None):
         super().__init__(project_name=project_name)
+        self._has_tool_context = bool(tool_context)
         self.tool_context = dict(tool_context or {})
         self._rules_tool_enabled = False
         if project_name:
@@ -209,7 +212,7 @@ class ExcelAgenticReviewer(ExcelReviewer):
         """工具调用循环；最终仍失败（返回错误）时降级为不带工具调用的普通审查，
         保证该文件至少能拿到一次正常审查结果，而不是让整次审查彻底失败（对齐
         AgenticCodeReviewer 的降级安全网，已知 Jedi 网关存在"思考截断"问题）。"""
-        if not self.tool_context:
+        if not self._has_tool_context:
             return super()._call_ai(user_content)
         if getattr(self.client, "supports_tools", False):
             result = self._run_native_tools_loop(user_content)

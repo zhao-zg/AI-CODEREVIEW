@@ -188,7 +188,10 @@ def execute_rules_tool(
     compliance_issues: List[Dict[str, Any]] = []
     if text:
         if rules.has_terms:
-            term_issues = check_term_rules(text, rules.terms, max_issues=max_results)
+            term_issues = check_term_rules(
+                text, rules.terms, max_issues=max_results,
+                ignore_names=rules.ignore_wrong_names,
+            )
         if rules.has_chinese_compliance:
             compliance_issues = check_chinese_compliance(
                 text, rules.chinese_compliance, max_issues=max_results
@@ -206,9 +209,14 @@ def execute_rules_tool(
         if matched:
             for item in matched:
                 meaning = f"（{item.get('meaning')}）" if item.get("meaning") else ""
+                wrong_names = [
+                    name for name in (item.get("wrong_names") or [])
+                    if name not in set(rules.ignore_wrong_names)
+                ]
+                warning = f" ← 错误/旧叫法：{'、'.join(wrong_names)}" if wrong_names else ""
                 lines.append(
                     f"- 正确：{' / '.join(item.get('correct_names') or [item.get('concept', '')])}"
-                    f" ← 错误/旧叫法：{'、'.join(item.get('wrong_names') or [])}{meaning}"
+                    f"{warning}{meaning}"
                 )
         else:
             lines.append("未找到匹配的术语规则。")

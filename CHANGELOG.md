@@ -9,6 +9,9 @@
   - UI「⚙️ 配置管理」新增「📐 项目规则」页签：查看各项目规则概况、编辑中文合规开关与检查项、术语规则、附加提示，上传 Excel/CSV 术语表，保存前自动备份
   - 新增默认模板 `conf_templates/project_rules.yml`，Docker 初始化（`scripts/docker_init.py`）自动补齐 `conf/project_rules.yml` 与 `conf/project_rules/` 默认文件
   - 文档：新增 [项目审查规则指南](docs/project_rules_guide.md)，README 与配置管理说明同步补充
+  - 术语规则：保留没有错误叫法的规范概念用于提示与 `check_project_rules` 查询；支持 `ignore_wrong_names` 忽略「单位」「贸易」等易误报常用词；修复 `term_rules: []` 无法清除继承默认规则的问题
+  - 扫描与报告：结构化 changes 下仅扫描 diff 新增行并映射真实 `文件:行号`；自动扫描问题确定性追加到最终审查报告；术语表加载失败仅告警不中断审查；规则解析按文件 mtime/size 缓存
+  - UI 与 Agentic 修复：继承 defaults 的中文合规/启用状态回显与保存不再丢失；支持字符串/字典形式 `term_rules` 回显；规则配置解析失败明确报错而非静默覆盖；Agentic 仅附加规则工具时不再改变原本无工具审查路径
 
 ### ✅ 测试
 - 新增 `biz/rules/test_rules.py`，覆盖术语表解析、中文合规检查、项目规则加载合并、上下文构建、`check_project_rules` 工具与审查提示词注入
